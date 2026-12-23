@@ -535,6 +535,7 @@ body,
   border-radius: 3px;
   overflow: hidden;
   cursor: pointer;
+  user-select: none;
   transition: border-color 0.1s ease, background 0.1s ease;
 }
 
@@ -546,6 +547,11 @@ body,
 .photo-card.is-selected {
   border-color: var(--text-primary);
   box-shadow: 0 0 0 1px var(--text-primary);
+}
+
+.photo-card.is-multi-selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-border);
 }
 
 .photo-card.is-pick .photo-thumb-frame::after {
@@ -1081,6 +1087,11 @@ body,
   display: flex;
   align-items: center;
   gap: 4px;
+}
+
+.selection-clear-btn {
+  font-variant-numeric: tabular-nums;
+  padding: 0 7px;
 }
 
 .ai-intent-input {

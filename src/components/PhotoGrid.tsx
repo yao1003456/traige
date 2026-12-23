@@ -22,9 +22,13 @@ export interface PhotoGridProps {
   burstGroups: BurstGroup[];
   expandedBurstIds: string[];
   activePhotoId: string | null;
+  selectedPhotoIds?: string[];
   onlyBurstRepresentatives: boolean;
   resolveImageUrl: (path: string | null) => string | null;
-  onSelectPhoto: (photoId: string) => void;
+  onSelectPhoto: (
+    photoId: string,
+    modifiers?: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean },
+  ) => void;
   onOpenLoupe: (photoId: string) => void;
   onToggleBurstExpand: (groupId: string) => void;
   onColumnsChange?: (columns: number) => void;
@@ -54,6 +58,7 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
   burstGroups,
   expandedBurstIds,
   activePhotoId,
+  selectedPhotoIds,
   onlyBurstRepresentatives,
   resolveImageUrl,
   onSelectPhoto,
@@ -140,6 +145,18 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
   const expandedSet = useMemo(
     () => new Set(expandedBurstIds),
     [expandedBurstIds],
+  );
+
+  const selectedSet = useMemo(
+    () =>
+      new Set(
+        selectedPhotoIds && selectedPhotoIds.length > 0
+          ? selectedPhotoIds
+          : activePhotoId
+            ? [activePhotoId]
+            : [],
+      ),
+    [selectedPhotoIds, activePhotoId],
   );
 
   const rowVirtualizer = useVirtualizer({
@@ -241,7 +258,10 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
             >
               {rowItems.map((item) => {
                 const { asset, analysis, aiEvaluation } = item;
-                const isSelected = asset.id === activePhotoId;
+                const isActive = asset.id === activePhotoId;
+                const isSelected = isActive || selectedSet.has(asset.id);
+                const isMultiSelected =
+                  isSelected && selectedSet.size > 1 && !isActive;
                 const thumbUrl = resolveImageUrl(
                   asset.thumbPath ?? asset.previewPath,
                 );
@@ -263,18 +283,26 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
                     key={asset.id}
                     data-testid={`photo-card-${asset.id}`}
                     data-selected={isSelected ? "true" : "false"}
+                    data-active={isActive ? "true" : "false"}
                     data-pick-flag={asset.pickFlag}
                     data-burst-member={isBurstMember ? "true" : "false"}
                     className={[
                       "photo-card",
-                      isSelected ? "is-selected" : "",
+                      isActive ? "is-selected" : "",
+                      isMultiSelected ? "is-multi-selected" : "",
                       asset.pickFlag === "pick" ? "is-pick" : "",
                       asset.pickFlag === "reject" ? "is-reject" : "",
                       isBurstMember ? "is-burst-member" : "",
                     ]
                       .filter(Boolean)
                       .join(" ")}
-                    onClick={() => onSelectPhoto(asset.id)}
+                    onClick={(e) =>
+                      onSelectPhoto(asset.id, {
+                        shiftKey: e.shiftKey,
+                        ctrlKey: e.ctrlKey,
+                        metaKey: e.metaKey,
+                      })
+                    }
                     onDoubleClick={() => {
                       onSelectPhoto(asset.id);
                       onOpenLoupe(asset.id);

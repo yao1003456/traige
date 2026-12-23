@@ -37,6 +37,8 @@ export interface ToolbarProps {
   photos: PhotoItem[];
   visibleCount: number;
   burstCount: number;
+  selectedCardCount?: number;
+  selectedScopeCount?: number;
   busy: boolean;
   aiSettings: AiSettingsView | null;
   onChangeFilter: (patch: Partial<FilterQuery>) => void;
@@ -46,6 +48,7 @@ export interface ToolbarProps {
   onExportXmp: () => void;
   onRunAiCulling: (intentPrompt?: string) => void;
   onApplyAiSuggestions: () => void;
+  onClearSelection?: () => void;
   onOpenAiSettings: () => void;
 }
 
@@ -69,6 +72,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   photos,
   visibleCount,
   burstCount,
+  selectedCardCount = 0,
+  selectedScopeCount = 0,
   busy,
   aiSettings,
   onChangeFilter,
@@ -78,6 +83,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onExportXmp,
   onRunAiCulling,
   onApplyAiSuggestions,
+  onClearSelection,
   onOpenAiSettings,
 }) => {
   const [folderInput, setFolderInput] = useState("");
@@ -128,6 +134,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   };
 
   const aiReady = isAiProviderConfigured(aiSettings);
+  const hasMultiSelection = selectedCardCount > 1 && selectedScopeCount > 1;
 
   const handleAiCullClick = () => {
     if (!aiReady) {
@@ -434,13 +441,30 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             data-testid="toolbar-ai-cull"
             title={
               aiReady
-                ? `Run automated review (${aiSettings?.provider ?? "model"} · ${aiSettings?.model ?? ""})`
+                ? hasMultiSelection
+                  ? `Run automated review on ${selectedScopeCount} selected photos (${aiSettings?.provider ?? "model"} · ${aiSettings?.model ?? ""})`
+                  : `Run automated review (${aiSettings?.provider ?? "model"} · ${aiSettings?.model ?? ""})`
                 : "Configure review provider in settings"
             }
           >
             <ScanSearch size={13} />
-            <span>Auto-Cull</span>
+            <span>
+              {hasMultiSelection ? `Auto-Cull (${selectedScopeCount})` : "Auto-Cull"}
+            </span>
           </button>
+          {hasMultiSelection && onClearSelection && (
+            <button
+              type="button"
+              className="btn btn-secondary selection-clear-btn"
+              onClick={onClearSelection}
+              disabled={busy}
+              data-testid="clear-selection-btn"
+              aria-label="Clear selection"
+              title="Clear selection (Esc)"
+            >
+              Clear ({selectedCardCount})
+            </button>
+          )}
           <button
             type="button"
             className="btn btn-secondary"

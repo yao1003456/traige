@@ -42,6 +42,7 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
 
   const aiConfigured = isAiProviderConfigured(store.state.aiSettings);
   const isDevelopMode = store.state.viewMode === "develop";
+  const hasMultiSelection = store.state.selectedPhotoIds.length > 1;
   const activeProgress =
     store.state.importProgress && store.state.importProgress.total > 0
       ? store.state.importProgress
@@ -57,6 +58,8 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
         photos={store.state.photos}
         visibleCount={store.visiblePhotos.length}
         burstCount={store.state.burstGroups.length}
+        selectedCardCount={store.state.selectedPhotoIds.length}
+        selectedScopeCount={store.effectiveSelectedPhotoIds.length}
         busy={store.state.busy}
         aiSettings={store.state.aiSettings}
         onChangeFilter={(patch) => void store.setFilter(patch)}
@@ -66,16 +69,23 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
         onExportXmp={() => void store.exportXmp({ onlyRatedOrFlagged: false })}
         onRunAiCulling={(intentPrompt) =>
           void store.runAiCulling({
+            photoIds: hasMultiSelection
+              ? store.effectiveSelectedPhotoIds
+              : undefined,
             intentPrompt,
             skipAlreadyEvaluated: true,
           })
         }
         onApplyAiSuggestions={() =>
           void store.applyAiSuggestions({
+            photoIds: hasMultiSelection
+              ? store.effectiveSelectedPhotoIds
+              : undefined,
             overwriteExisting: false,
             rejectBlinks: true,
           })
         }
+        onClearSelection={store.clearSelection}
         onOpenAiSettings={store.openAiSettings}
       />
 
@@ -127,11 +137,12 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
               burstGroups={store.state.burstGroups}
               expandedBurstIds={store.state.expandedBurstIds}
               activePhotoId={store.state.activePhotoId}
+              selectedPhotoIds={store.state.selectedPhotoIds}
               onlyBurstRepresentatives={Boolean(
                 store.state.filter.onlyBurstRepresentatives,
               )}
               resolveImageUrl={resolveImageUrl}
-              onSelectPhoto={store.setActivePhotoId}
+              onSelectPhoto={store.selectPhoto}
               onOpenLoupe={(photoId) => {
                 store.setActivePhotoId(photoId);
                 store.setViewMode("loupe");

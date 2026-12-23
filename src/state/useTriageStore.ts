@@ -58,6 +58,8 @@ export interface TriageState {
   expandedBurstIds: string[];
   viewMode: ViewMode;
   activePhotoId: string | null;
+  selectedPhotoIds: string[];
+  selectionAnchorId: string | null;
   compareLeftId: string | null;
   compareRightId: string | null;
   activeCompareSide: CompareSide;
@@ -113,6 +115,8 @@ export function createInitialTriageState(
     expandedBurstIds: [],
     viewMode: "grid",
     activePhotoId: null,
+    selectedPhotoIds: [],
+    selectionAnchorId: null,
     compareLeftId: null,
     compareRightId: null,
     activeCompareSide: "left",
@@ -151,6 +155,12 @@ export type TriageAction =
   | { type: "SET_FILTER"; filter: FilterQuery }
   | { type: "TOGGLE_BURST_EXPANDED"; groupId: string }
   | { type: "SET_ACTIVE_PHOTO"; photoId: string | null }
+  | {
+      type: "SET_SELECTION";
+      activePhotoId: string | null;
+      selectedPhotoIds: string[];
+      selectionAnchorId: string | null;
+    }
   | { type: "SET_VIEW_MODE"; viewMode: ViewMode }
   | {
       type: "ENTER_COMPARE";
@@ -255,6 +265,47 @@ export function computeVisiblePhotos(
   }
 
   return result;
+}
+
+export function expandSelectionForCollapsedBursts(
+  selectedIds: string[],
+  photos: PhotoItem[],
+  onlyBurstRepresentatives: boolean,
+  expandedBurstIds: string[],
+): string[] {
+  const uniqueSelected: string[] = [];
+  const seen = new Set<string>();
+  const photoById = new Map<string, PhotoItem>();
+  for (const item of photos) {
+    photoById.set(item.asset.id, item);
+  }
+  const expandedSet = new Set(expandedBurstIds);
+
+  const pushUnique = (id: string) => {
+    if (!seen.has(id)) {
+      seen.add(id);
+      uniqueSelected.push(id);
+    }
+  };
+
+  for (const id of selectedIds) {
+    pushUnique(id);
+    if (!onlyBurstRepresentatives) {
+      continue;
+    }
+    const item = photoById.get(id);
+    const gid = item?.analysis?.burstGroupId;
+    if (!gid || expandedSet.has(gid)) {
+      continue;
+    }
+    for (const member of photos) {
+      if (member.analysis?.burstGroupId === gid) {
+        pushUnique(member.asset.id);
+      }
+    }
+  }
+
+  return uniqueSelected;
 }
 
 export function resolveComparePair(
@@ -414,6 +465,21 @@ export function triageReducer(
         ? state.activePhotoId
         : (nextVisible[0]?.asset.id ?? action.photos[0]?.asset.id ?? null);
 
+      const presentIds = new Set(action.photos.map((p) => p.asset.id));
+      const prunedSelection = state.selectedPhotoIds.filter((id) =>
+        presentIds.has(id),
+      );
+      const nextSelectedIds =
+        prunedSelection.length > 0
+          ? prunedSelection
+          : nextActiveId
+            ? [nextActiveId]
+            : [];
+      const nextAnchorId =
+        state.selectionAnchorId && presentIds.has(state.selectionAnchorId)
+          ? state.selectionAnchorId
+          : nextActiveId;
+
       const leftExists =
         state.compareLeftId !== null &&
         action.photos.some((p) => p.asset.id === state.compareLeftId);
@@ -439,6 +505,8 @@ export function triageReducer(
         photos: action.photos,
         burstGroups: action.burstGroups,
         activePhotoId: nextActiveId,
+        selectedPhotoIds: nextSelectedIds,
+        selectionAnchorId: nextAnchorId,
         compareLeftId: leftExists ? state.compareLeftId : null,
         compareRightId: rightExists ? state.compareRightId : null,
         moodsByPhotoId: nextMoods,
@@ -465,6 +533,15 @@ export function triageReducer(
       return {
         ...state,
         activePhotoId: action.photoId,
+        selectedPhotoIds: action.photoId ? [action.photoId] : [],
+        selectionAnchorId: action.photoId,
+      };
+    case "SET_SELECTION":
+      return {
+        ...state,
+        activePhotoId: action.activePhotoId,
+        selectedPhotoIds: action.selectedPhotoIds,
+        selectionAnchorId: action.selectionAnchorId,
       };
     case "SET_VIEW_MODE":
       return {
@@ -1331,6 +1408,14 @@ export function useTriageStore({
       }
       const nextFlag: PickFlag =
         target.asset.pickFlag === "pick" ? "unflagged" : "pick";
+      if (!photoId && curr.viewMode === "grid" && curr.selectedPhotoIds.length > 1) {
+        const results = await Promise.all(
+          curr.selectedPhotoIds.map((id) =>
+            updateCulling({ photoId: id, pickFlag: nextFlag }),
+          ),
+        );
+        return results[0] ?? null;
+      }
       return updateCulling({ photoId: target.asset.id, pickFlag: nextFlag });
     },
     [getShortcutTargetPhoto, updateCulling],
@@ -1347,6 +1432,14 @@ export function useTriageStore({
       }
       const nextFlag: PickFlag =
         target.asset.pickFlag === "reject" ? "unflagged" : "reject";
+      if (!photoId && curr.viewMode === "grid" && curr.selectedPhotoIds.length > 1) {
+        const results = await Promise.all(
+          curr.selectedPhotoIds.map((id) =>
+            updateCulling({ photoId: id, pickFlag: nextFlag }),
+          ),
+        );
+        return results[0] ?? null;
+      }
       return updateCulling({ photoId: target.asset.id, pickFlag: nextFlag });
     },
     [getShortcutTargetPhoto, updateCulling],
@@ -1360,6 +1453,14 @@ export function useTriageStore({
         : getShortcutTargetPhoto();
       if (!target) {
         return null;
+      }
+      if (!photoId && curr.viewMode === "grid" && curr.selectedPhotoIds.length > 1) {
+        const results = await Promise.all(
+          curr.selectedPhotoIds.map((id) =>
+            updateCulling({ photoId: id, rating }),
+          ),
+        );
+        return results[0] ?? null;
       }
       return updateCulling({ photoId: target.asset.id, rating });
     },
@@ -1386,6 +1487,119 @@ export function useTriageStore({
 
   const setActivePhotoId = useCallback((photoId: string | null) => {
     dispatch({ type: "SET_ACTIVE_PHOTO", photoId });
+  }, []);
+
+  const selectPhoto = useCallback(
+    (
+      photoId: string,
+      modifiers?: { shiftKey?: boolean; ctrlKey?: boolean; metaKey?: boolean },
+    ) => {
+      const curr = stateRef.current;
+      const list = visiblePhotosRef.current;
+      const shift = Boolean(modifiers?.shiftKey);
+      const toggle = Boolean(modifiers?.ctrlKey || modifiers?.metaKey);
+
+      if (shift) {
+        const anchor = curr.selectionAnchorId ?? curr.activePhotoId ?? photoId;
+        const startIdx = list.findIndex((p) => p.asset.id === anchor);
+        const endIdx = list.findIndex((p) => p.asset.id === photoId);
+        let rangeIds: string[];
+        if (startIdx >= 0 && endIdx >= 0) {
+          const lo = Math.min(startIdx, endIdx);
+          const hi = Math.max(startIdx, endIdx);
+          rangeIds = list.slice(lo, hi + 1).map((p) => p.asset.id);
+        } else {
+          rangeIds = [photoId];
+        }
+        const nextIds = toggle
+          ? Array.from(new Set([...curr.selectedPhotoIds, ...rangeIds]))
+          : rangeIds;
+        dispatch({
+          type: "SET_SELECTION",
+          activePhotoId: photoId,
+          selectedPhotoIds: nextIds,
+          selectionAnchorId: anchor,
+        });
+        return;
+      }
+
+      if (toggle) {
+        const base =
+          curr.selectedPhotoIds.length > 0
+            ? curr.selectedPhotoIds
+            : curr.activePhotoId
+              ? [curr.activePhotoId]
+              : [];
+        const exists = base.includes(photoId);
+        if (exists) {
+          const nextIds = base.filter((id) => id !== photoId);
+          if (nextIds.length === 0) {
+            dispatch({
+              type: "SET_SELECTION",
+              activePhotoId: photoId,
+              selectedPhotoIds: [photoId],
+              selectionAnchorId: photoId,
+            });
+            return;
+          }
+          const nextActive =
+            curr.activePhotoId === photoId
+              ? nextIds[nextIds.length - 1]
+              : curr.activePhotoId;
+          dispatch({
+            type: "SET_SELECTION",
+            activePhotoId: nextActive,
+            selectedPhotoIds: nextIds,
+            selectionAnchorId: nextActive,
+          });
+        } else {
+          dispatch({
+            type: "SET_SELECTION",
+            activePhotoId: photoId,
+            selectedPhotoIds: [...base, photoId],
+            selectionAnchorId: photoId,
+          });
+        }
+        return;
+      }
+
+      dispatch({
+        type: "SET_SELECTION",
+        activePhotoId: photoId,
+        selectedPhotoIds: [photoId],
+        selectionAnchorId: photoId,
+      });
+    },
+    [],
+  );
+
+  const selectAllVisible = useCallback(() => {
+    const curr = stateRef.current;
+    const list = visiblePhotosRef.current;
+    if (list.length === 0) {
+      return;
+    }
+    const ids = list.map((p) => p.asset.id);
+    const nextActive =
+      curr.activePhotoId && ids.includes(curr.activePhotoId)
+        ? curr.activePhotoId
+        : ids[0];
+    dispatch({
+      type: "SET_SELECTION",
+      activePhotoId: nextActive,
+      selectedPhotoIds: ids,
+      selectionAnchorId: nextActive,
+    });
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    const curr = stateRef.current;
+    dispatch({
+      type: "SET_SELECTION",
+      activePhotoId: curr.activePhotoId,
+      selectedPhotoIds: curr.activePhotoId ? [curr.activePhotoId] : [],
+      selectionAnchorId: curr.activePhotoId,
+    });
   }, []);
 
   const setViewMode = useCallback((viewMode: ViewMode) => {
@@ -1472,7 +1686,7 @@ export function useTriageStore({
   }, []);
 
   const moveSelection = useCallback(
-    (direction: "left" | "right" | "up" | "down") => {
+    (direction: "left" | "right" | "up" | "down", extendRange = false) => {
       const curr = stateRef.current;
       const list = visiblePhotosRef.current;
       if (list.length === 0) {
@@ -1528,17 +1742,31 @@ export function useTriageStore({
       }
 
       const nextIdx = Math.max(0, Math.min(list.length - 1, idx + delta));
-      dispatch({ type: "SET_ACTIVE_PHOTO", photoId: list[nextIdx].asset.id });
+      const nextId = list[nextIdx].asset.id;
+
+      if (extendRange && curr.viewMode === "grid") {
+        const anchor = curr.selectionAnchorId ?? curr.activePhotoId ?? nextId;
+        const anchorIdx = list.findIndex((p) => p.asset.id === anchor);
+        if (anchorIdx >= 0) {
+          const lo = Math.min(anchorIdx, nextIdx);
+          const hi = Math.max(anchorIdx, nextIdx);
+          dispatch({
+            type: "SET_SELECTION",
+            activePhotoId: nextId,
+            selectedPhotoIds: list.slice(lo, hi + 1).map((p) => p.asset.id),
+            selectionAnchorId: anchor,
+          });
+          return;
+        }
+      }
+
+      dispatch({ type: "SET_ACTIVE_PHOTO", photoId: nextId });
     },
     [],
   );
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) {
-        return;
-      }
-
       const target = e.target as HTMLElement | null;
       const tagName = target?.tagName?.toUpperCase();
       const isTextTarget =
@@ -1546,6 +1774,23 @@ export function useTriageStore({
         tagName === "TEXTAREA" ||
         tagName === "SELECT" ||
         Boolean(target?.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (
+          e.key.toLowerCase() === "a" &&
+          !stateRef.current.aiSettingsOpen &&
+          !isTextTarget &&
+          stateRef.current.viewMode === "grid"
+        ) {
+          e.preventDefault();
+          selectAllVisible();
+        }
+        return;
+      }
+
+      if (e.altKey) {
+        return;
+      }
 
       if (e.key === "Escape") {
         if (stateRef.current.aiSettingsOpen) {
@@ -1556,6 +1801,11 @@ export function useTriageStore({
         if (stateRef.current.viewMode !== "grid") {
           e.preventDefault();
           dispatch({ type: "SET_VIEW_MODE", viewMode: "grid" });
+          return;
+        }
+        if (stateRef.current.selectedPhotoIds.length > 1) {
+          e.preventDefault();
+          clearSelection();
         }
         return;
       }
@@ -1572,22 +1822,22 @@ export function useTriageStore({
 
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        moveSelection("left");
+        moveSelection("left", e.shiftKey);
         return;
       }
       if (e.key === "ArrowRight") {
         e.preventDefault();
-        moveSelection("right");
+        moveSelection("right", e.shiftKey);
         return;
       }
       if (e.key === "ArrowUp") {
         e.preventDefault();
-        moveSelection("up");
+        moveSelection("up", e.shiftKey);
         return;
       }
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        moveSelection("down");
+        moveSelection("down", e.shiftKey);
         return;
       }
 
@@ -1629,7 +1879,9 @@ export function useTriageStore({
       }
     },
     [
+      clearSelection,
       moveSelection,
+      selectAllVisible,
       setRating,
       toggleCompareMode,
       togglePick,
@@ -1656,9 +1908,26 @@ export function useTriageStore({
     [state.photos, state.compareRightId],
   );
 
+  const effectiveSelectedPhotoIds = useMemo(
+    () =>
+      expandSelectionForCollapsedBursts(
+        state.selectedPhotoIds,
+        state.photos,
+        Boolean(state.filter.onlyBurstRepresentatives),
+        state.expandedBurstIds,
+      ),
+    [
+      state.selectedPhotoIds,
+      state.photos,
+      state.filter.onlyBurstRepresentatives,
+      state.expandedBurstIds,
+    ],
+  );
+
   return {
     state,
     visiblePhotos,
+    effectiveSelectedPhotoIds,
     activePhoto,
     compareLeftPhoto,
     compareRightPhoto,
@@ -1692,6 +1961,9 @@ export function useTriageStore({
     setColorLabel,
     toggleBurstExpanded,
     setActivePhotoId,
+    selectPhoto,
+    selectAllVisible,
+    clearSelection,
     setViewMode,
     toggleCompareMode,
     toggleZoom,

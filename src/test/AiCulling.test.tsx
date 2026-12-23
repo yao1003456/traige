@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import App from "../App";
@@ -413,5 +413,91 @@ describe("Phase 2 Gemini AI Culling UI", () => {
     await waitFor(() => {
       expect(screen.getByTestId("ai-usage-cost")).toHaveTextContent("$0.00");
     });
+  });
+
+  it("supports Shift+Click range, Ctrl+Click toggle, Ctrl+A, and scoped Auto-Cull expanding collapsed bursts", async () => {
+    const user = userEvent.setup();
+    const { photos, burstGroups } = createSampleCatalog();
+    // Collapsed visible cards: b2 (burst-sony-1 with b1,b2,b3), s25-1, heic-missing
+    const capturedPhotoIds: Array<string[] | undefined> = [];
+
+    const transport = new InMemoryTriageTransport({
+      photos,
+      burstGroups,
+      aiSettings: {
+        provider: "gemini",
+        model: "gemini-3.5-flash-lite",
+        apiKeyConfigured: true,
+        apiKeyPreview: "AIza••••9999",
+      },
+      onRunAiCulling: (req) => {
+        capturedPhotoIds.push(req.photoIds);
+        return {
+          evaluations: [],
+          report: {
+            providerId: "gemini",
+            modelId: "gemini-3.5-flash-lite",
+            evaluatedCount: req.photoIds?.length ?? 0,
+            skippedCount: 0,
+            burstsEvaluated: 1,
+            autoAppliedCount: 0,
+            errors: [],
+          },
+        };
+      },
+    });
+
+    render(<App transport={transport} />);
+    const cardB2 = await screen.findByTestId("photo-card-b2");
+    const cardS25 = screen.getByTestId("photo-card-s25-1");
+    const cardHeic = screen.getByTestId("photo-card-heic-missing");
+
+    // Plain click b2, then Shift+Click s25-1 -> selects 2 cards (expands collapsed burst to 4 photoIds)
+    fireEvent.click(cardB2);
+    fireEvent.click(cardS25, { shiftKey: true });
+
+    expect(cardB2).toHaveAttribute("data-selected", "true");
+    expect(cardS25).toHaveAttribute("data-selected", "true");
+    expect(cardHeic).toHaveAttribute("data-selected", "false");
+    expect(screen.getByTestId("toolbar-ai-cull")).toHaveTextContent(
+      "Auto-Cull (4)",
+    );
+    expect(screen.getByTestId("clear-selection-btn")).toHaveTextContent(
+      "Clear (2)",
+    );
+
+    // Run Auto-Cull -> sends only [b2, b1, b3, s25-1] (not heic-missing)
+    await user.click(screen.getByTestId("toolbar-ai-cull"));
+    await waitFor(() => {
+      expect(capturedPhotoIds).toHaveLength(1);
+    });
+    expect(new Set(capturedPhotoIds[0])).toEqual(
+      new Set(["b1", "b2", "b3", "s25-1"]),
+    );
+
+    // Ctrl+Click heic-missing adds it to selection (5 total photos)
+    fireEvent.click(cardHeic, { ctrlKey: true });
+    expect(cardHeic).toHaveAttribute("data-selected", "true");
+    expect(screen.getByTestId("toolbar-ai-cull")).toHaveTextContent(
+      "Auto-Cull (5)",
+    );
+
+    // Escape in Grid clears multi-selection back to single card
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.getByTestId("toolbar-ai-cull")).toHaveTextContent("Auto-Cull");
+    expect(screen.queryByTestId("clear-selection-btn")).not.toBeInTheDocument();
+
+    // Ctrl+A selects all visible cards
+    fireEvent.keyDown(window, { key: "a", ctrlKey: true });
+    expect(cardB2).toHaveAttribute("data-selected", "true");
+    expect(cardS25).toHaveAttribute("data-selected", "true");
+    expect(cardHeic).toHaveAttribute("data-selected", "true");
+    expect(screen.getByTestId("clear-selection-btn")).toHaveTextContent(
+      "Clear (3)",
+    );
+
+    // Clear button collapses back to single selection
+    await user.click(screen.getByTestId("clear-selection-btn"));
+    expect(screen.queryByTestId("clear-selection-btn")).not.toBeInTheDocument();
   });
 });
