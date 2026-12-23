@@ -937,7 +937,7 @@ export const DevelopView: React.FC<DevelopViewProps> = ({
 
                 {moodsList.length === 0 ? (
                   <p className="muted-copy">
-                    Click <strong>Suggest Moods</strong> to inspect lighting and
+                    Click <strong>Suggest Looks</strong> to inspect lighting and
                     propose 3–4 editable color recipes.
                   </p>
                 ) : (

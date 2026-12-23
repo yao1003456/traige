@@ -136,6 +136,56 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   const aiReady = isAiProviderConfigured(aiSettings);
   const hasMultiSelection = selectedCardCount > 1 && selectedScopeCount > 1;
 
+  const minAiSelectValue =
+    (filter.minAestheticScore ?? 0) > 0
+      ? String(filter.minAestheticScore)
+      : filter.onlyAiEvaluated
+        ? "reviewed"
+        : "all";
+
+  const hasActiveFilters =
+    activePickFlags.length > 0 ||
+    (filter.minRating ?? 0) > 0 ||
+    activeColorLabels.length > 0 ||
+    activePairStatuses.length > 0 ||
+    activeHeadAngles.length > 0 ||
+    Boolean(filter.searchText?.trim()) ||
+    Boolean(filter.excludeEyesClosed) ||
+    smileFilterActive ||
+    Boolean(filter.onlyAiBestInBurst) ||
+    Boolean(filter.onlyAiEvaluated) ||
+    (filter.minAestheticScore ?? 0) > 0;
+
+  const handleMinAiChange = (value: string) => {
+    if (value === "all") {
+      onChangeFilter({ minAestheticScore: 0, onlyAiEvaluated: false });
+    } else if (value === "reviewed") {
+      onChangeFilter({ minAestheticScore: 0, onlyAiEvaluated: true });
+    } else {
+      onChangeFilter({
+        minAestheticScore: Number(value),
+        onlyAiEvaluated: true,
+      });
+    }
+  };
+
+  const handleResetFilters = () => {
+    onChangeFilter({
+      pickFlags: [],
+      minRating: 0,
+      colorLabels: [],
+      pairStatuses: [],
+      headAngles: [],
+      gazeDirections: [],
+      searchText: "",
+      excludeEyesClosed: false,
+      smileQualities: [],
+      onlyAiBestInBurst: false,
+      onlyAiEvaluated: false,
+      minAestheticScore: 0,
+    });
+  };
+
   const handleAiCullClick = () => {
     if (!aiReady) {
       onOpenAiSettings();
@@ -297,6 +347,25 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           </select>
         </label>
 
+        <label className="filter-label">
+          <span>Min AI</span>
+          <select
+            aria-label="Minimum AI score"
+            data-testid="filter-min-ai-score"
+            className="select-input"
+            value={minAiSelectValue}
+            onChange={(e) => handleMinAiChange(e.target.value)}
+          >
+            <option value="all">All</option>
+            <option value="reviewed">Reviewed</option>
+            <option value="5">5.0+</option>
+            <option value="6">6.0+</option>
+            <option value="7">7.0+</option>
+            <option value="8">8.0+</option>
+            <option value="9">9.0+</option>
+          </select>
+        </label>
+
         <div className="filter-group" role="group" aria-label="Color filter">
           {COLOR_FILTERS.map((color) => {
             const active = activeColorLabels.includes(color);
@@ -420,6 +489,18 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             <Layers size={12} />
             <span>Stacks</span>
           </button>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              className="chip-btn"
+              onClick={handleResetFilters}
+              data-testid="reset-filters-btn"
+              title="Clear all active filters"
+            >
+              Reset
+            </button>
+          )}
         </div>
 
         <span className="toolbar-sep" aria-hidden="true" />
@@ -483,9 +564,16 @@ export const Toolbar: React.FC<ToolbarProps> = ({
             aria-label="Sort by"
             className="select-input"
             value={filter.sortBy ?? "captureTime"}
-            onChange={(e) =>
-              onChangeFilter({ sortBy: e.target.value as SortField })
-            }
+            onChange={(e) => {
+              const nextSort = e.target.value as SortField;
+              const defaultDir: SortDirection =
+                nextSort === "aestheticScore" ||
+                nextSort === "rating" ||
+                nextSort === "sharpness"
+                  ? "desc"
+                  : "asc";
+              onChangeFilter({ sortBy: nextSort, sortDir: defaultDir });
+            }}
           >
             <option value="captureTime">Capture Time</option>
             <option value="fileName">File Name</option>

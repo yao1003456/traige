@@ -15,7 +15,8 @@ import {
   Layers,
   X,
 } from "lucide-react";
-import type { BurstGroup, PhotoAsset, PhotoItem } from "../types/triage";
+import { pickBurstCoverPhoto } from "../state/useTriageStore";
+import type { BurstGroup, PhotoAsset, PhotoItem, SortField } from "../types/triage";
 
 export interface PhotoGridProps {
   photos: PhotoItem[];
@@ -24,6 +25,8 @@ export interface PhotoGridProps {
   activePhotoId: string | null;
   selectedPhotoIds?: string[];
   onlyBurstRepresentatives: boolean;
+  sortBy?: SortField;
+  burstMatchingCounts?: Record<string, number>;
   resolveImageUrl: (path: string | null) => string | null;
   onSelectPhoto: (
     photoId: string,
@@ -60,6 +63,8 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
   activePhotoId,
   selectedPhotoIds,
   onlyBurstRepresentatives,
+  sortBy,
+  burstMatchingCounts,
   resolveImageUrl,
   onSelectPhoto,
   onOpenLoupe,
@@ -135,12 +140,11 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
       }
     }
     for (const [gId, members] of membersByGroup.entries()) {
-      const rep =
-        members.find((m) => m.analysis?.isBurstRepresentative) ?? members[0];
+      const rep = pickBurstCoverPhoto(members, sortBy);
       headerByGroup.set(gId, rep.asset.id);
     }
     return headerByGroup;
-  }, [photos]);
+  }, [photos, sortBy]);
 
   const expandedSet = useMemo(
     () => new Set(expandedBurstIds),
@@ -268,14 +272,22 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
                 const pairBadge = formatPairBadge(asset);
                 const groupId = analysis?.burstGroupId ?? null;
                 const burstGroup = groupId ? burstGroupMap.get(groupId) : undefined;
-                const isBurstRep = Boolean(analysis?.isBurstRepresentative);
+                const headerPhotoId = groupId
+                  ? burstHeaderPhotoIdByGroup.get(groupId)
+                  : undefined;
                 const isExpanded = groupId ? expandedSet.has(groupId) : false;
-                const isBurstMember = Boolean(groupId && !isBurstRep);
+                const isBurstMember = Boolean(
+                  groupId && headerPhotoId != null && headerPhotoId !== asset.id,
+                );
+                const stackCount = groupId
+                  ? (burstMatchingCounts?.[groupId] ?? burstGroup?.count ?? 0)
+                  : 0;
                 const isBurstHeader = Boolean(
                   onlyBurstRepresentatives &&
                     groupId &&
                     burstGroup &&
-                    burstHeaderPhotoIdByGroup.get(groupId) === asset.id,
+                    stackCount >= 2 &&
+                    headerPhotoId === asset.id,
                 );
 
                 return (
@@ -389,7 +401,7 @@ export const PhotoGrid: React.FC<PhotoGridProps> = ({
                           }}
                         >
                           <Layers size={12} />
-                          <span>{burstGroup.count}</span>
+                          <span>{stackCount}</span>
                           {isExpanded ? (
                             <ChevronDown size={12} />
                           ) : (

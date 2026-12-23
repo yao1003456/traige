@@ -601,17 +601,17 @@ fn is_retryable_ai_error(err: &TriageError) -> bool {
     }
 }
 
-fn sleep_with_cancel(delay_ms: u64, cancel: &AtomicBool) -> bool {
+fn sleep_with_cancel(delay_ms: u64, cancel: &AtomicBool, fatal_abort: &AtomicBool) -> bool {
     let mut remaining = delay_ms;
     while remaining > 0 {
-        if cancel.load(Ordering::SeqCst) {
+        if cancel.load(Ordering::SeqCst) || fatal_abort.load(Ordering::SeqCst) {
             return true;
         }
         let slice = remaining.min(50);
         std::thread::sleep(Duration::from_millis(slice));
         remaining -= slice;
     }
-    cancel.load(Ordering::SeqCst)
+    cancel.load(Ordering::SeqCst) || fatal_abort.load(Ordering::SeqCst)
 }
 
 #[derive(Default)]
@@ -857,7 +857,7 @@ fn run_ai_culling_internal(
                                         );
                                         cb(evt);
                                     }
-                                    if sleep_with_cancel(delay_ms, cancel_flag) {
+                                    if sleep_with_cancel(delay_ms, cancel_flag, &fatal_abort) {
                                         was_cancelled_during_retry = true;
                                         break Err(TriageError::Internal("cancelled".to_string()));
                                     }

@@ -24,6 +24,7 @@ import {
   type ProposeMoodsRequest,
   type RunAiCullingReport,
   type RunAiCullingRequest,
+  type SortField,
   type SyncLookRequest,
   type UpdateAiSettingsInput,
   type UpdateCullingInput,
@@ -200,6 +201,24 @@ function clampZoomScale(scale: number): number {
   return Math.max(1.0, Math.min(4.0, Math.round(scale * 100) / 100));
 }
 
+export function pickBurstCoverPhoto(
+  groupMembers: PhotoItem[],
+  sortBy?: SortField,
+): PhotoItem {
+  if (
+    sortBy === "aestheticScore" ||
+    sortBy === "rating" ||
+    sortBy === "sharpness"
+  ) {
+    return groupMembers[0];
+  }
+  return (
+    groupMembers.find((m) => m.aiEvaluation?.burstAiRank === 1) ??
+    groupMembers.find((m) => m.analysis?.isBurstRepresentative) ??
+    groupMembers[0]
+  );
+}
+
 export function computeVisiblePhotos(
   photos: PhotoItem[],
   filter: FilterQuery,
@@ -238,9 +257,7 @@ export function computeVisiblePhotos(
     }
 
     const groupMembers = byGroup.get(groupId) ?? [item];
-    const rep =
-      groupMembers.find((m) => m.analysis?.isBurstRepresentative) ??
-      groupMembers[0];
+    const rep = pickBurstCoverPhoto(groupMembers, filter.sortBy);
 
     if (expandedSet.has(groupId)) {
       if (!emittedIds.has(rep.asset.id)) {
@@ -335,10 +352,16 @@ export function resolveComparePair(
             .map((p) => p.asset.id);
 
     if (memberIds.length >= 2) {
+      const aiWinnerId = photos.find(
+        (p) =>
+          memberIds.includes(p.asset.id) &&
+          p.aiEvaluation?.burstAiRank === 1,
+      )?.asset.id;
       const repId =
-        group && memberIds.includes(group.representativePhotoId)
+        aiWinnerId ??
+        (group && memberIds.includes(group.representativePhotoId)
           ? group.representativePhotoId
-          : memberIds[0];
+          : memberIds[0]);
       const rightId =
         activeItem.asset.id !== repId
           ? activeItem.asset.id
@@ -707,7 +730,9 @@ export function triageReducer(
       const r = action.report;
       const errSuffix =
         r.errors.length > 0
-          ? `, ${r.errors.length} ${r.errors.length === 1 ? "error" : "errors"}`
+          ? r.evaluatedCount > 0
+            ? `, ${r.errors.length} ${r.errors.length === 1 ? "error" : "errors"}: ${r.errors[0]}`
+            : `, ${r.errors.length} ${r.errors.length === 1 ? "error" : "errors"}`
           : "";
       const appliedSuffix =
         r.autoAppliedCount > 0 ? `, ${r.autoAppliedCount} applied` : "";
@@ -796,6 +821,8 @@ export function useTriageStore({
   const gridColumnsRef = useRef(gridColumns);
   gridColumnsRef.current = gridColumns;
 
+  const catalogRequestIdRef = useRef(0);
+
   const visiblePhotos = useMemo(
     () =>
       computeVisiblePhotos(
@@ -812,6 +839,7 @@ export function useTriageStore({
   const loadCatalog = useCallback(
     async (overrideFilter?: FilterQuery) => {
       const activeFilter = overrideFilter ?? stateRef.current.filter;
+      const reqId = ++catalogRequestIdRef.current;
       dispatch({ type: "SET_BUSY", busy: true });
       try {
         // Fetch all matching items so collapsible bursts and compare strips retain burst members.
@@ -819,12 +847,18 @@ export function useTriageStore({
           ...activeFilter,
           onlyBurstRepresentatives: false,
         });
+        if (reqId !== catalogRequestIdRef.current) {
+          return;
+        }
         dispatch({
           type: "CATALOG_LOADED",
           photos: snapshot.photos,
           burstGroups: snapshot.burstGroups,
         });
       } catch (err) {
+        if (reqId !== catalogRequestIdRef.current) {
+          return;
+        }
         dispatch({
           type: "SET_ERROR",
           error: err instanceof Error ? err.message : String(err),
@@ -1123,7 +1157,9 @@ export function useTriageStore({
       try {
         const report = await transport.runAiCulling(request);
         dispatch({ type: "AI_CULLING_COMPLETED", report });
-        await loadCatalog(stateRef.current.filter);
+        if (report.evaluatedCount > 0 || report.autoAppliedCount > 0) {
+          await loadCatalog(stateRef.current.filter);
+        }
         await loadAiUsage();
         return report;
       } catch (err) {

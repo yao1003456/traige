@@ -425,9 +425,9 @@ export function filterAndSortCatalog(
       if (ta === null && tb === null) {
         cmp = 0;
       } else if (ta === null) {
-        cmp = 1;
+        return 1;
       } else if (tb === null) {
-        cmp = -1;
+        return -1;
       } else {
         cmp = ta - tb;
       }
@@ -439,9 +439,9 @@ export function filterAndSortCatalog(
       if (sa === null && sb === null) {
         cmp = 0;
       } else if (sa === null) {
-        cmp = 1;
+        return 1;
       } else if (sb === null) {
-        cmp = -1;
+        return -1;
       } else {
         cmp = sa - sb;
       }

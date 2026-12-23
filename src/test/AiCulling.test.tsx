@@ -500,4 +500,178 @@ describe("Phase 2 Gemini AI Culling UI", () => {
     await user.click(screen.getByTestId("clear-selection-btn"));
     expect(screen.queryByTestId("clear-selection-btn")).not.toBeInTheDocument();
   });
+
+  it("filters by Min AI score, hides single-match burst badges, sorts AI Score DESC with winner cover, and resets filters", async () => {
+    const user = userEvent.setup();
+    const burstId = "burst-ai-rank";
+
+    // Frame A has higher local sharpness (isBurstRepresentative: true) but blinked -> AI score 4.2
+    const sharpBlink = makePhotoItem(
+      "sharp-blink",
+      {
+        fileName: "DSC_1001.ARW",
+        captureTimeMs: 1_730_000_000_100,
+      },
+      {
+        burstGroupId: burstId,
+        burstRank: 1,
+        isBurstRepresentative: true,
+        sharpnessScore: 800,
+      },
+      {
+        aestheticScore: 4.2,
+        eyesClosed: true,
+        burstAiRank: 2,
+      },
+    );
+
+    // Frame B is slightly softer locally but nailed the expression -> AI winner 9.2
+    const aiWinner = makePhotoItem(
+      "ai-winner",
+      {
+        fileName: "DSC_1002.ARW",
+        captureTimeMs: 1_730_000_000_400,
+      },
+      {
+        burstGroupId: burstId,
+        burstRank: 2,
+        isBurstRepresentative: false,
+        sharpnessScore: 650,
+      },
+      {
+        aestheticScore: 9.2,
+        eyesClosed: false,
+        burstAiRank: 1,
+      },
+    );
+
+    const midSolo = makePhotoItem(
+      "mid-solo",
+      {
+        fileName: "DSC_2001.ARW",
+        captureTimeMs: 1_730_000_010_000,
+      },
+      {},
+      { aestheticScore: 7.4 },
+    );
+
+    const unscoredSolo = makePhotoItem(
+      "unscored-solo",
+      {
+        fileName: "DSC_3001.ARW",
+        captureTimeMs: 1_730_000_020_000,
+      },
+      {},
+      null,
+    );
+
+    const burstGroups: BurstGroup[] = [
+      {
+        id: burstId,
+        representativePhotoId: "sharp-blink",
+        photoIds: ["sharp-blink", "ai-winner"],
+        count: 2,
+        startTimeMs: 1_730_000_000_100,
+        endTimeMs: 1_730_000_000_400,
+        bestSharpnessPhotoId: "sharp-blink",
+      },
+    ];
+
+    const transport = new InMemoryTriageTransport({
+      photos: [sharpBlink, aiWinner, midSolo, unscoredSolo],
+      burstGroups,
+      aiSettings: { apiKeyConfigured: true, apiKeyPreview: "AIza••••9999" },
+    });
+
+    render(<App transport={transport} />);
+    await screen.findByTestId("photo-card-ai-winner");
+
+    // Collapsed burst promotes AI winner (9.2) instead of sharp blink (4.2)
+    expect(screen.getByTestId("photo-card-ai-winner")).toBeInTheDocument();
+    expect(screen.queryByTestId("photo-card-sharp-blink")).not.toBeInTheDocument();
+    expect(screen.getByTestId("burst-badge-burst-ai-rank")).toHaveTextContent("2");
+
+    // Switching Sort by -> AI Score auto-flips direction to DESC
+    await user.selectOptions(
+      screen.getByLabelText("Sort by"),
+      "aestheticScore",
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: "Toggle sort direction" }),
+      ).toHaveTextContent("DESC");
+    });
+
+    const cards = Array.from(
+      screen.getByTestId("photo-grid").querySelectorAll("[data-testid^='photo-card-']"),
+    ).map((el) => el.getAttribute("data-testid"));
+    expect(cards).toEqual([
+      "photo-card-ai-winner",
+      "photo-card-mid-solo",
+      "photo-card-unscored-solo",
+    ]);
+
+    // Filter Min AI -> 8.0+ hides mid-solo, unscored-solo, sharp-blink, AND hides 1-item stack badge
+    await user.selectOptions(screen.getByTestId("filter-min-ai-score"), "8");
+    await waitFor(() => {
+      expect(screen.getByTestId("photo-card-ai-winner")).toBeInTheDocument();
+      expect(screen.queryByTestId("photo-card-mid-solo")).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("photo-card-unscored-solo"),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.queryByTestId("burst-badge-burst-ai-rank"),
+    ).not.toBeInTheDocument();
+
+    // Reset Filters restores all visible cards and burst badge
+    await user.click(screen.getByTestId("reset-filters-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("photo-card-mid-solo")).toBeInTheDocument();
+      expect(
+        screen.getByTestId("photo-card-unscored-solo"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("burst-badge-burst-ai-rank"),
+      ).toHaveTextContent("2");
+    });
+  });
+
+  it("preserves error banner when Auto-Cull returns 0 evaluated photos with an error", async () => {
+    const user = userEvent.setup();
+    const { photos, burstGroups } = createSampleCatalog();
+
+    const transport = new InMemoryTriageTransport({
+      photos,
+      burstGroups,
+      aiSettings: {
+        provider: "gemini",
+        model: "gemini-3.5-flash-lite",
+        apiKeyConfigured: true,
+        apiKeyPreview: "AIza••••9999",
+      },
+      onRunAiCulling: () => ({
+        evaluations: [],
+        report: {
+          providerId: "gemini",
+          modelId: "gemini-3.5-flash-lite",
+          evaluatedCount: 0,
+          skippedCount: 0,
+          burstsEvaluated: 0,
+          autoAppliedCount: 0,
+          errors: ["Gemini API error (HTTP 404): model not found"],
+        },
+      }),
+    });
+
+    render(<App transport={transport} />);
+    await screen.findByTestId("photo-card-b2");
+
+    await user.click(screen.getByTestId("toolbar-ai-cull"));
+    await waitFor(() => {
+      const banner = screen.getByTestId("status-banner");
+      expect(banner).toHaveClass("is-error");
+      expect(banner).toHaveTextContent("HTTP 404");
+    });
+  });
 });

@@ -43,6 +43,16 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
   const aiConfigured = isAiProviderConfigured(store.state.aiSettings);
   const isDevelopMode = store.state.viewMode === "develop";
   const hasMultiSelection = store.state.selectedPhotoIds.length > 1;
+  const burstMatchingCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const item of store.state.photos) {
+      const gid = item.analysis?.burstGroupId;
+      if (gid) {
+        counts[gid] = (counts[gid] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [store.state.photos]);
   const activeProgress =
     store.state.importProgress && store.state.importProgress.total > 0
       ? store.state.importProgress
@@ -141,6 +151,8 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
               onlyBurstRepresentatives={Boolean(
                 store.state.filter.onlyBurstRepresentatives,
               )}
+              sortBy={store.state.filter.sortBy}
+              burstMatchingCounts={burstMatchingCounts}
               resolveImageUrl={resolveImageUrl}
               onSelectPhoto={store.selectPhoto}
               onOpenLoupe={(photoId) => {

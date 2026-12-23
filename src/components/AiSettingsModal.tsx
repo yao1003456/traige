@@ -31,15 +31,24 @@ const GEMINI_PRESET_MODELS = [
     value: "gemini-3.5-flash-lite",
     label: "gemini-3.5-flash-lite — Fast (Default)",
   },
-  { value: "gemini-2.5-pro", label: "gemini-2.5-pro — High detail" },
   {
-    value: "gemini-2.5-flash-lite",
-    label: "gemini-2.5-flash-lite — Low cost",
+    value: "gemini-3.1-flash-lite",
+    label: "gemini-3.1-flash-lite — Lowest cost",
   },
-  { value: "gemini-2.5-flash", label: "gemini-2.5-flash — Legacy" },
+  {
+    value: "gemini-3.8-flash",
+    label: "gemini-3.8-flash — Higher accuracy",
+  },
+  {
+    value: "gemini-3.1-pro-preview",
+    label: "gemini-3.1-pro-preview — Deep critique",
+  },
+  { value: "gemini-2.5-pro", label: "gemini-2.5-pro — Legacy Pro" },
 ];
 
 const OLLAMA_PRESET_MODELS = [
+  { value: "qwen3-vl:4b", label: "qwen3-vl:4b — Best for 8 GB VRAM" },
+  { value: "gemma3:4b", label: "gemma3:4b — Lightweight (8 GB VRAM)" },
   { value: "llama3.2-vision", label: "llama3.2-vision — 11B (Default)" },
   { value: "qwen2.5vl", label: "qwen2.5vl — Vision-Language" },
   { value: "llava", label: "llava — Standard" },
