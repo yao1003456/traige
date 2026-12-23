@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo } from "react";
+import { Square } from "lucide-react";
 import { createDefaultTransport, type TriageTransport } from "./api/triageClient";
 import { AiSettingsModal } from "./components/AiSettingsModal";
 import { CompareView } from "./components/CompareView";
@@ -41,6 +42,12 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
 
   const aiConfigured = isAiProviderConfigured(store.state.aiSettings);
   const isDevelopMode = store.state.viewMode === "develop";
+  const activeProgress =
+    store.state.importProgress && store.state.importProgress.total > 0
+      ? store.state.importProgress
+      : store.state.aiCullingProgress && store.state.aiCullingProgress.total > 0
+        ? store.state.aiCullingProgress
+        : null;
 
   return (
     <div className="triage-app" data-testid="triage-app">
@@ -60,7 +67,7 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
         onRunAiCulling={(intentPrompt) =>
           void store.runAiCulling({
             intentPrompt,
-            skipAlreadyEvaluated: false,
+            skipAlreadyEvaluated: true,
           })
         }
         onApplyAiSuggestions={() =>
@@ -72,13 +79,29 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
         onOpenAiSettings={store.openAiSettings}
       />
 
-      {(store.state.error || store.state.statusMessage) && (
+      {(store.state.error ||
+        store.state.statusMessage ||
+        store.state.aiCullingActive) && (
         <div
           className={`status-banner ${store.state.error ? "is-error" : "is-info"}`}
           data-testid="status-banner"
         >
-          <span>{store.state.error ?? store.state.statusMessage}</span>
-          {store.state.importProgress && store.state.importProgress.total > 0 && (
+          <div className="status-banner-content">
+            <span>{store.state.error ?? store.state.statusMessage}</span>
+            {store.state.aiCullingActive && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm status-cancel-btn"
+                onClick={() => void store.cancelAiCulling()}
+                disabled={store.state.aiCancelling}
+                data-testid="cancel-ai-culling-btn"
+              >
+                <Square size={11} />
+                <span>{store.state.aiCancelling ? "Stopping…" : "Stop"}</span>
+              </button>
+            )}
+          </div>
+          {activeProgress && (
             <div className="status-progress-track" aria-hidden="true">
               <div
                 className="status-progress-fill"
@@ -86,9 +109,7 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
                   width: `${Math.min(
                     100,
                     Math.round(
-                      (store.state.importProgress.completed /
-                        store.state.importProgress.total) *
-                        100,
+                      (activeProgress.completed / activeProgress.total) * 100,
                     ),
                   )}%`,
                 }}
@@ -218,14 +239,20 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
                 store.openAiSettings();
                 return;
               }
-              void store.runAiCulling({ photoIds: [photoId] });
+              void store.runAiCulling({
+                photoIds: [photoId],
+                skipAlreadyEvaluated: false,
+              });
             }}
             onAnalyzeBurst={(burstGroupId) => {
               if (!aiConfigured) {
                 store.openAiSettings();
                 return;
               }
-              void store.runAiCulling({ burstGroupId });
+              void store.runAiCulling({
+                burstGroupId,
+                skipAlreadyEvaluated: false,
+              });
             }}
             onAcceptAiSuggestion={(photoId) =>
               void store.applyAiSuggestions({
@@ -242,9 +269,11 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
       <AiSettingsModal
         open={store.state.aiSettingsOpen}
         settings={store.state.aiSettings}
+        usage={store.state.aiUsage}
         busy={store.state.busy}
         onClose={store.closeAiSettings}
         onSave={store.saveAiSettings}
+        onResetUsage={store.resetAiUsage}
       />
     </div>
   );

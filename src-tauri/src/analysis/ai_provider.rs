@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::TriageError;
 pub use crate::models::{
-    AiEvaluationResult, AiMoodProposal, AiMoodResponse, GazeDirection, HeadAngle, PickFlag,
-    SmileQuality,
+    AiEvaluationResult, AiMoodProposal, AiMoodResponse, AiTokenUsage, GazeDirection, HeadAngle,
+    PickFlag, SmileQuality,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +47,8 @@ pub struct AiBatchEvaluationRequest {
 pub struct AiBatchEvaluationResult {
     pub evaluations: Vec<AiEvaluationResult>,
     pub burst_winner_photo_id: Option<String>,
+    #[serde(default)]
+    pub usage: AiTokenUsage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +103,7 @@ pub trait AiProvider: Send + Sync {
         Ok(AiBatchEvaluationResult {
             evaluations,
             burst_winner_photo_id,
+            usage: AiTokenUsage::default(),
         })
     }
 

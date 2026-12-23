@@ -153,6 +153,7 @@ impl AiProvider for RecordingBurstAiProvider {
         Ok(AiBatchEvaluationResult {
             evaluations,
             burst_winner_photo_id,
+            usage: Default::default(),
         })
     }
 }

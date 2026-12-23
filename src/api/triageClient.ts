@@ -3,10 +3,12 @@ import { listen } from "@tauri-apps/api/event";
 import {
   createDefaultEditRecipe,
   sanitizeEditRecipe,
+  type AiCullingProgressEvent,
   type AiEvaluationResult,
   type AiMoodProposal,
   type AiMoodResponse,
   type AiSettingsView,
+  type AiUsageSummary,
   type ApplyAiSuggestionsReport,
   type ApplyAiSuggestionsRequest,
   type BatchExportJpegReport,
@@ -44,6 +46,9 @@ export interface TriageTransport {
   getAiSettings(): Promise<AiSettingsView>;
   saveAiSettings(input: UpdateAiSettingsInput): Promise<AiSettingsView>;
   runAiCulling(request: RunAiCullingRequest): Promise<RunAiCullingReport>;
+  cancelAiCulling(): Promise<boolean>;
+  getAiUsage(): Promise<AiUsageSummary>;
+  resetAiUsage(): Promise<AiUsageSummary>;
   applyAiSuggestions(
     request: ApplyAiSuggestionsRequest,
   ): Promise<ApplyAiSuggestionsReport>;
@@ -59,6 +64,9 @@ export interface TriageTransport {
   resolveImageUrl(path: string | null): string | null;
   onImportProgress?(
     handler: (event: ImportProgressEvent) => void,
+  ): Promise<() => void>;
+  onAiCullingProgress?(
+    handler: (event: AiCullingProgressEvent) => void,
   ): Promise<() => void>;
 }
 
@@ -102,6 +110,17 @@ export class TauriTransport implements TriageTransport {
     });
   }
 
+  async onAiCullingProgress(
+    handler: (event: AiCullingProgressEvent) => void,
+  ): Promise<() => void> {
+    return listen<AiCullingProgressEvent>(
+      "triage://ai-culling-progress",
+      (evt) => {
+        handler(evt.payload);
+      },
+    );
+  }
+
   async getAiSettings(): Promise<AiSettingsView> {
     return invoke<AiSettingsView>("get_ai_settings");
   }
@@ -114,6 +133,18 @@ export class TauriTransport implements TriageTransport {
     request: RunAiCullingRequest,
   ): Promise<RunAiCullingReport> {
     return invoke<RunAiCullingReport>("run_ai_culling", { request });
+  }
+
+  async cancelAiCulling(): Promise<boolean> {
+    return invoke<boolean>("cancel_ai_culling");
+  }
+
+  async getAiUsage(): Promise<AiUsageSummary> {
+    return invoke<AiUsageSummary>("get_ai_usage");
+  }
+
+  async resetAiUsage(): Promise<AiUsageSummary> {
+    return invoke<AiUsageSummary>("reset_ai_usage");
   }
 
   async applyAiSuggestions(
@@ -176,6 +207,8 @@ export interface InMemoryTransportOptions {
   burstGroups?: BurstGroup[];
   pickedFolderPath?: string | null;
   aiSettings?: Partial<AiSettingsView>;
+  aiUsage?: Partial<AiUsageSummary>;
+  onCancelAiCulling?: () => boolean;
   onImportFolder?: (
     request: ImportFolderRequest,
     currentPhotos: PhotoItem[],
@@ -188,10 +221,15 @@ export interface InMemoryTransportOptions {
   onRunAiCulling?: (
     request: RunAiCullingRequest,
     currentPhotos: PhotoItem[],
-  ) => {
-    evaluations: AiEvaluationResult[];
-    report: RunAiCullingReport;
-  };
+  ) =>
+    | {
+        evaluations: AiEvaluationResult[];
+        report: RunAiCullingReport;
+      }
+    | Promise<{
+        evaluations: AiEvaluationResult[];
+        report: RunAiCullingReport;
+      }>;
   onProposeMoods?: (
     request: ProposeMoodsRequest,
     photo: PhotoItem,
@@ -559,6 +597,11 @@ export class InMemoryTriageTransport implements TriageTransport {
   private burstGroups: BurstGroup[];
   private pickedFolderPath: string | null;
   private aiSettings: AiSettingsView;
+  private aiUsage: AiUsageSummary;
+  private aiProgressListeners = new Set<
+    (event: AiCullingProgressEvent) => void
+  >();
+  private onCancelAiCulling?: () => boolean;
   private geminiModel: string;
   private ollamaEndpoint: string;
   private ollamaModel: string;
@@ -594,6 +637,18 @@ export class InMemoryTriageTransport implements TriageTransport {
       ollamaModel: this.ollamaModel,
       ...options.aiSettings,
     };
+    this.aiUsage = {
+      totalRequests: 0,
+      totalPhotosEvaluated: 0,
+      totalMoodProposals: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      lastUpdatedAtMs: null,
+      ...options.aiUsage,
+    };
+    this.onCancelAiCulling = options.onCancelAiCulling;
     this.onImportFolder = options.onImportFolder;
     this.onRunAiCulling = options.onRunAiCulling;
     this.onProposeMoods = options.onProposeMoods;
@@ -800,6 +855,46 @@ export class InMemoryTriageTransport implements TriageTransport {
     return this.aiSettings.apiKeyConfigured;
   }
 
+  emitAiCullingProgress(event: AiCullingProgressEvent): void {
+    for (const listener of this.aiProgressListeners) {
+      listener(event);
+    }
+  }
+
+  async onAiCullingProgress(
+    handler: (event: AiCullingProgressEvent) => void,
+  ): Promise<() => void> {
+    this.aiProgressListeners.add(handler);
+    return () => {
+      this.aiProgressListeners.delete(handler);
+    };
+  }
+
+  async cancelAiCulling(): Promise<boolean> {
+    if (this.onCancelAiCulling) {
+      return this.onCancelAiCulling();
+    }
+    return false;
+  }
+
+  async getAiUsage(): Promise<AiUsageSummary> {
+    return { ...this.aiUsage };
+  }
+
+  async resetAiUsage(): Promise<AiUsageSummary> {
+    this.aiUsage = {
+      totalRequests: 0,
+      totalPhotosEvaluated: 0,
+      totalMoodProposals: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      lastUpdatedAtMs: null,
+    };
+    return { ...this.aiUsage };
+  }
+
   async runAiCulling(
     request: RunAiCullingRequest,
   ): Promise<RunAiCullingReport> {
@@ -812,7 +907,7 @@ export class InMemoryTriageTransport implements TriageTransport {
     }
 
     if (this.onRunAiCulling) {
-      const outcome = this.onRunAiCulling(
+      const outcome = await this.onRunAiCulling(
         request,
         this.photos.map(clonePhotoItem),
       );
@@ -821,6 +916,22 @@ export class InMemoryTriageTransport implements TriageTransport {
         const evalRes = byId.get(item.asset.id);
         return evalRes ? { ...item, aiEvaluation: evalRes } : item;
       });
+      const r = outcome.report;
+      const inTok = r.inputTokens ?? 0;
+      const outTok = r.outputTokens ?? 0;
+      const totTok = r.totalTokens ?? inTok + outTok;
+      this.aiUsage = {
+        totalRequests: this.aiUsage.totalRequests + (r.apiCalls ?? 1),
+        totalPhotosEvaluated:
+          this.aiUsage.totalPhotosEvaluated + r.evaluatedCount,
+        totalMoodProposals: this.aiUsage.totalMoodProposals,
+        inputTokens: this.aiUsage.inputTokens + inTok,
+        outputTokens: this.aiUsage.outputTokens + outTok,
+        totalTokens: this.aiUsage.totalTokens + totTok,
+        estimatedCostUsd:
+          this.aiUsage.estimatedCostUsd + (r.estimatedCostUsd ?? 0),
+        lastUpdatedAtMs: Date.now(),
+      };
       return outcome.report;
     }
 

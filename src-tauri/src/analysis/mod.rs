@@ -12,7 +12,8 @@ use rayon::prelude::*;
 
 pub use ai_provider::{
     AiBatchEvaluationRequest, AiBatchEvaluationResult, AiEvaluationRequest, AiEvaluationResult,
-    AiMetadataSummary, AiMoodProposal, AiMoodRequest, AiMoodResponse, AiProvider, NoopAiProvider,
+    AiMetadataSummary, AiMoodProposal, AiMoodRequest, AiMoodResponse, AiProvider, AiTokenUsage,
+    NoopAiProvider,
 };
 pub use burst::{
     group_bursts, BurstAssignment, BurstCandidate, BurstGroupingOutput, BURST_MAX_ANCHOR_HAMMING,

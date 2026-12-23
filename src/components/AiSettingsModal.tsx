@@ -9,14 +9,21 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { AiSettingsView, UpdateAiSettingsInput } from "../types/triage";
+import type {
+  AiSettingsView,
+  AiUsageSummary,
+  UpdateAiSettingsInput,
+} from "../types/triage";
+import { formatEstimatedUsd } from "../state/useTriageStore";
 
 export interface AiSettingsModalProps {
   open: boolean;
   settings: AiSettingsView | null;
+  usage?: AiUsageSummary | null;
   busy: boolean;
   onClose: () => void;
   onSave: (input: UpdateAiSettingsInput) => Promise<AiSettingsView | null>;
+  onResetUsage?: () => Promise<AiUsageSummary | null>;
 }
 
 const GEMINI_PRESET_MODELS = [
@@ -41,9 +48,11 @@ const OLLAMA_PRESET_MODELS = [
 export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
   open,
   settings,
+  usage,
   busy,
   onClose,
   onSave,
+  onResetUsage,
 }) => {
   const [provider, setProvider] = useState<"gemini" | "ollama">(
     settings?.provider === "ollama" ? "ollama" : "gemini",
@@ -363,6 +372,58 @@ export const AiSettingsModal: React.FC<AiSettingsModalProps> = ({
               Apply suggested picks and ratings to unflagged photos automatically
             </span>
           </label>
+
+          {usage && (
+            <div className="ai-usage-card" data-testid="ai-usage-section">
+              <div className="ai-usage-header">
+                <span>API Usage &amp; Estimated Spend</span>
+                {onResetUsage && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy || usage.totalRequests === 0}
+                    onClick={() => void onResetUsage()}
+                    data-testid="reset-ai-usage-btn"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+              <dl className="ai-usage-grid">
+                <div>
+                  <dt>API Calls</dt>
+                  <dd>{usage.totalRequests.toLocaleString()}</dd>
+                </div>
+                <div>
+                  <dt>Photos Reviewed</dt>
+                  <dd>
+                    {usage.totalPhotosEvaluated.toLocaleString()}
+                    {usage.totalMoodProposals > 0
+                      ? ` (+${usage.totalMoodProposals} moods)`
+                      : ""}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Input / Output Tokens</dt>
+                  <dd>
+                    {usage.inputTokens.toLocaleString()} /{" "}
+                    {usage.outputTokens.toLocaleString()}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Estimated Spend</dt>
+                  <dd data-testid="ai-usage-cost">
+                    {formatEstimatedUsd(usage.estimatedCostUsd)}
+                  </dd>
+                </div>
+              </dl>
+              <p className="field-hint">
+                Tracked locally from provider responses using standard paid-tier
+                rates (Free Tier is $0). Check actual billing &amp; quota in
+                Google AI Studio.
+              </p>
+            </div>
+          )}
 
           <div className="modal-footer">
             <button

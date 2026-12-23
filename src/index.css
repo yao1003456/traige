@@ -456,6 +456,20 @@ body,
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.status-banner-content {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.status-cancel-btn {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+}
+
 .status-progress-track {
   position: absolute;
   left: 0;
@@ -1206,6 +1220,9 @@ body,
 .modal-card {
   width: 100%;
   max-width: 468px;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: 4px;
@@ -1244,6 +1261,7 @@ body,
   flex-direction: column;
   gap: 13px;
   padding: 14px 16px;
+  overflow-y: auto;
 }
 
 .form-field {
@@ -1320,6 +1338,46 @@ body,
 .checkbox-field input[type="checkbox"] {
   accent-color: var(--accent);
   margin-top: 2px;
+}
+
+.ai-usage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 3px;
+  background: var(--bg-elevated);
+}
+
+.ai-usage-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ai-usage-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-usage-grid dt {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.ai-usage-grid dd {
+  margin: 1px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .modal-footer {

@@ -540,8 +540,77 @@ pub struct RunAiCullingRequest {
     pub auto_apply_suggestions: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiTokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+}
+
+impl AiTokenUsage {
+    pub fn add_assign(&mut self, other: AiTokenUsage) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+    }
+}
+
+/// Estimate API cost in USD for a token usage delta based on standard paid-tier rates.
+/// Local providers (e.g. Ollama) return `0.0`.
+pub fn estimate_ai_cost_usd(provider_id: &str, model_id: &str, usage: AiTokenUsage) -> f64 {
+    if !provider_id.eq_ignore_ascii_case("gemini") {
+        return 0.0;
+    }
+    let m = model_id.to_ascii_lowercase();
+    let (input_per_m, output_per_m) = if m.contains("3.5-flash-lite") {
+        (0.30, 2.50)
+    } else if m.contains("3.1-flash-lite") {
+        (0.25, 1.50)
+    } else if m.contains("2.5-flash-lite") {
+        (0.10, 0.40)
+    } else if m.contains("pro") {
+        (1.25, 10.00)
+    } else {
+        (0.30, 2.50)
+    };
+    (usage.input_tokens as f64 / 1_000_000.0) * input_per_m
+        + (usage.output_tokens as f64 / 1_000_000.0) * output_per_m
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AiUsageSummary {
+    pub total_requests: u64,
+    pub total_photos_evaluated: u64,
+    pub total_mood_proposals: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub last_updated_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AiCullingProgressEvent {
+    pub stage: String,
+    pub completed: usize,
+    pub total: usize,
+    pub evaluated_count: usize,
+    pub skipped_count: usize,
+    pub bursts_evaluated: usize,
+    pub error_count: usize,
+    pub api_calls: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub current_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct RunAiCullingReport {
     pub provider_id: String,
     pub model_id: String,
@@ -550,6 +619,12 @@ pub struct RunAiCullingReport {
     pub bursts_evaluated: usize,
     pub auto_applied_count: usize,
     pub errors: Vec<String>,
+    pub cancelled: bool,
+    pub api_calls: usize,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,6 +740,8 @@ pub struct AiMoodResponse {
     pub model_id: String,
     pub moods: Vec<AiMoodProposal>,
     pub generated_at_ms: i64,
+    #[serde(default)]
+    pub usage: AiTokenUsage,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -15,8 +15,8 @@ use crate::analysis::ai_provider::{
 use crate::edit_recipe::EditRecipe;
 use crate::error::TriageError;
 use crate::models::{
-    now_epoch_ms, AiEvaluationResult, AiMoodProposal, AiMoodResponse, GazeDirection, HeadAngle,
-    PickFlag, SmileQuality,
+    now_epoch_ms, AiEvaluationResult, AiMoodProposal, AiMoodResponse, AiTokenUsage, GazeDirection,
+    HeadAngle, PickFlag, SmileQuality,
 };
 
 pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
@@ -111,6 +111,7 @@ impl GeminiProvider {
             return Ok(AiBatchEvaluationResult {
                 evaluations: Vec::new(),
                 burst_winner_photo_id: None,
+                usage: AiTokenUsage::default(),
             });
         }
 
@@ -155,13 +156,16 @@ impl GeminiProvider {
 
         let raw_text = extract_candidate_text(&response.body)
             .map_err(|err| redact_error(err, &self.config.api_key))?;
-        parse_structured_culling_response(
+        let usage = extract_gemini_usage(&response.body);
+        let mut result = parse_structured_culling_response(
             &raw_text,
             items,
             is_burst,
             self.provider_id(),
             &self.config.model,
-        )
+        )?;
+        result.usage = usage;
+        Ok(result)
     }
 
     fn propose_moods_internal(&self, request: &AiMoodRequest) -> Result<AiMoodResponse, TriageError> {
@@ -229,12 +233,15 @@ impl GeminiProvider {
 
         let raw_text = extract_candidate_text(&response.body)
             .map_err(|err| redact_error(err, &self.config.api_key))?;
-        parse_mood_proposals_response(
+        let usage = extract_gemini_usage(&response.body);
+        let mut mood_res = parse_mood_proposals_response(
             &raw_text,
             &request.photo_id,
             self.provider_id(),
             &self.config.model,
-        )
+        )?;
+        mood_res.usage = usage;
+        Ok(mood_res)
     }
 }
 
@@ -273,6 +280,7 @@ impl AiProvider for GeminiProvider {
             return Ok(AiBatchEvaluationResult {
                 evaluations: Vec::new(),
                 burst_winner_photo_id: None,
+                usage: AiTokenUsage::default(),
             });
         }
 
@@ -286,9 +294,11 @@ impl AiProvider for GeminiProvider {
         }
 
         let mut all_evals = Vec::with_capacity(request.items.len());
+        let mut total_usage = AiTokenUsage::default();
         for chunk in request.items.chunks(GEMINI_MAX_IMAGES_PER_REQUEST) {
             let res = self.evaluate_chunk(chunk, is_burst, request.intent_prompt.as_deref())?;
             all_evals.extend(res.evaluations);
+            total_usage.add_assign(res.usage);
         }
 
         let burst_winner_photo_id = if is_burst && !all_evals.is_empty() {
@@ -300,6 +310,7 @@ impl AiProvider for GeminiProvider {
         Ok(AiBatchEvaluationResult {
             evaluations: all_evals,
             burst_winner_photo_id,
+            usage: total_usage,
         })
     }
 
@@ -553,6 +564,37 @@ fn extract_candidate_text(response_body: &str) -> Result<String, TriageError> {
     )))
 }
 
+pub(crate) fn extract_gemini_usage(response_body: &str) -> AiTokenUsage {
+    let Ok(parsed) = serde_json::from_str::<Value>(response_body) else {
+        return AiTokenUsage::default();
+    };
+    let Some(meta) = parsed.get("usageMetadata") else {
+        return AiTokenUsage::default();
+    };
+    let input_tokens = meta
+        .get("promptTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let candidate_tokens = meta
+        .get("candidatesTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thoughts_tokens = meta
+        .get("thoughtsTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = candidate_tokens.saturating_add(thoughts_tokens);
+    let total_tokens = meta
+        .get("totalTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    AiTokenUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+    }
+}
+
 pub(crate) fn strip_markdown_fences(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
@@ -690,6 +732,7 @@ pub(crate) fn parse_structured_culling_response(
     Ok(AiBatchEvaluationResult {
         evaluations,
         burst_winner_photo_id,
+        usage: AiTokenUsage::default(),
     })
 }
 
@@ -1037,6 +1080,7 @@ pub(crate) fn parse_mood_proposals_response(
         model_id: model_id.to_string(),
         moods,
         generated_at_ms: now_epoch_ms(),
+        usage: AiTokenUsage::default(),
     })
 }
 
@@ -1697,6 +1741,34 @@ mod tests {
         assert_eq!(
             mask_api_key("AIzaSyABCDEF12345678"),
             Some("AIza••••5678".to_string())
+        );
+    }
+
+    #[test]
+    fn extracts_usage_metadata_including_thoughts_and_estimates_cost() {
+        let body = json!({
+            "usageMetadata": {
+                "promptTokenCount": 2500,
+                "candidatesTokenCount": 400,
+                "thoughtsTokenCount": 100,
+                "totalTokenCount": 3000
+            }
+        })
+        .to_string();
+        let usage = extract_gemini_usage(&body);
+        assert_eq!(usage.input_tokens, 2500);
+        assert_eq!(usage.output_tokens, 500);
+        assert_eq!(usage.total_tokens, 3000);
+
+        let cost = crate::models::estimate_ai_cost_usd("gemini", "gemini-3.5-flash-lite", usage);
+        // 2500 * 0.30/1M + 500 * 2.50/1M = 0.00075 + 0.00125 = 0.00200
+        assert!((cost - 0.002).abs() < 1e-9);
+
+        let missing = extract_gemini_usage(r#"{"candidates":[]}"#);
+        assert_eq!(missing, AiTokenUsage::default());
+        assert_eq!(
+            crate::models::estimate_ai_cost_usd("ollama", "llama3.2-vision", usage),
+            0.0
         );
     }
 

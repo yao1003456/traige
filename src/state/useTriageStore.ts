@@ -3,8 +3,10 @@ import type { TriageTransport } from "../api/triageClient";
 import {
   createDefaultEditRecipe,
   sanitizeEditRecipe,
+  type AiCullingProgressEvent,
   type AiMoodResponse,
   type AiSettingsView,
+  type AiUsageSummary,
   type ApplyAiSuggestionsRequest,
   type BatchExportJpegRequest,
   type BurstGroup,
@@ -70,6 +72,10 @@ export interface TriageState {
   lastExportReport: ExportXmpReport | null;
   aiSettings: AiSettingsView | null;
   aiSettingsOpen: boolean;
+  aiCullingActive: boolean;
+  aiCancelling: boolean;
+  aiCullingProgress: AiCullingProgressEvent | null;
+  aiUsage: AiUsageSummary | null;
   lastAiReport: RunAiCullingReport | null;
   copiedRecipe: EditRecipe | null;
   moodsByPhotoId: Record<string, AiMoodResponse>;
@@ -121,6 +127,10 @@ export function createInitialTriageState(
     lastExportReport: null,
     aiSettings: null,
     aiSettingsOpen: false,
+    aiCullingActive: false,
+    aiCancelling: false,
+    aiCullingProgress: null,
+    aiUsage: null,
     lastAiReport: null,
     copiedRecipe: null,
     moodsByPhotoId: {},
@@ -161,6 +171,13 @@ export type TriageAction =
   | { type: "EXPORT_COMPLETED"; report: ExportXmpReport; exportedIds: string[] }
   | { type: "AI_SETTINGS_LOADED"; settings: AiSettingsView }
   | { type: "SET_AI_SETTINGS_OPEN"; open: boolean }
+  | { type: "SET_AI_CULLING_STARTED"; statusMessage: string }
+  | { type: "SET_AI_CANCELLING" }
+  | {
+      type: "SET_AI_CULLING_PROGRESS";
+      progress: AiCullingProgressEvent | null;
+    }
+  | { type: "AI_USAGE_LOADED"; usage: AiUsageSummary }
   | { type: "AI_CULLING_COMPLETED"; report: RunAiCullingReport }
   | { type: "SET_COPIED_RECIPE"; recipe: EditRecipe | null }
   | { type: "SET_PROPOSING_MOODS"; busy: boolean }
@@ -293,6 +310,44 @@ export function resolveComparePair(
   };
 }
 
+function formatTokens(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) {
+    return "0";
+  }
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000).toFixed(2)}M`;
+  }
+  if (n >= 1_000) {
+    return `${(n / 1_000).toFixed(1)}K`;
+  }
+  return `${Math.round(n)}`;
+}
+
+export function formatEstimatedUsd(cost: number): string {
+  if (!Number.isFinite(cost) || cost <= 0) {
+    return "$0.00";
+  }
+  if (cost < 0.01) {
+    return "<$0.01";
+  }
+  return `~$${cost.toFixed(2)}`;
+}
+
+function formatAiProgressMessage(p: AiCullingProgressEvent): string {
+  const skippedPart = p.skippedCount > 0 ? ` (${p.skippedCount} skipped)` : "";
+  const tokenPart =
+    p.totalTokens > 0
+      ? ` · ${formatTokens(p.totalTokens)} tok · est. ${formatEstimatedUsd(p.estimatedCostUsd)}`
+      : "";
+  if (p.stage === "rate_limited" && p.currentNote) {
+    return `Reviewing photos: ${p.completed} / ${p.total}${skippedPart}${tokenPart} — ${p.currentNote}`;
+  }
+  if (p.stage === "cancelling") {
+    return `Stopping auto-culling — saving ${p.evaluatedCount} completed…`;
+  }
+  return `Reviewing photos: ${p.completed} / ${p.total}${skippedPart}${tokenPart}`;
+}
+
 export function triageReducer(
   state: TriageState,
   action: TriageAction,
@@ -312,6 +367,9 @@ export function triageReducer(
       return {
         ...state,
         busy: false,
+        aiCullingActive: false,
+        aiCancelling: false,
+        aiCullingProgress: null,
         importProgress: null,
         error: action.error,
       };
@@ -532,6 +590,42 @@ export function triageReducer(
         ...state,
         aiSettingsOpen: action.open,
       };
+    case "SET_AI_CULLING_STARTED":
+      return {
+        ...state,
+        busy: true,
+        error: null,
+        aiCullingActive: true,
+        aiCancelling: false,
+        aiCullingProgress: null,
+        statusMessage: action.statusMessage,
+      };
+    case "SET_AI_CANCELLING":
+      return {
+        ...state,
+        aiCancelling: true,
+        statusMessage: "Stopping after current batch…",
+      };
+    case "SET_AI_CULLING_PROGRESS": {
+      const p = action.progress;
+      if (!p) {
+        return { ...state, aiCullingProgress: null };
+      }
+      if (p.stage === "completed" || p.stage === "cancelled") {
+        return { ...state, aiCullingProgress: null };
+      }
+      return {
+        ...state,
+        aiCullingActive: true,
+        aiCullingProgress: p,
+        statusMessage: formatAiProgressMessage(p),
+      };
+    }
+    case "AI_USAGE_LOADED":
+      return {
+        ...state,
+        aiUsage: action.usage,
+      };
     case "AI_CULLING_COMPLETED": {
       const r = action.report;
       const errSuffix =
@@ -542,11 +636,30 @@ export function triageReducer(
         r.autoAppliedCount > 0 ? `, ${r.autoAppliedCount} applied` : "";
       const photoWord = r.evaluatedCount === 1 ? "photo" : "photos";
       const burstWord = r.burstsEvaluated === 1 ? "burst" : "bursts";
+      const tokenSuffix =
+        r.totalTokens && r.totalTokens > 0
+          ? ` · ${formatTokens(r.totalTokens)} tok · est. ${formatEstimatedUsd(r.estimatedCostUsd ?? 0)}`
+          : "";
+      let statusMessage: string;
+      if (r.cancelled) {
+        statusMessage = `Stopped auto-culling — saved ${r.evaluatedCount} ${photoWord} (${r.burstsEvaluated} ${burstWord})${tokenSuffix}`;
+      } else if (
+        r.evaluatedCount === 0 &&
+        r.skippedCount > 0 &&
+        r.errors.length === 0
+      ) {
+        statusMessage = `All ${r.skippedCount} photos already reviewed (skipped)`;
+      } else {
+        statusMessage = `Reviewed ${r.evaluatedCount} ${photoWord} (${r.burstsEvaluated} ${burstWord}) with ${r.modelId}${tokenSuffix}${appliedSuffix}${errSuffix}`;
+      }
       return {
         ...state,
         busy: false,
+        aiCullingActive: false,
+        aiCancelling: false,
+        aiCullingProgress: null,
         lastAiReport: r,
-        statusMessage: `Reviewed ${r.evaluatedCount} ${photoWord} (${r.burstsEvaluated} ${burstWord}) with ${r.modelId}${appliedSuffix}${errSuffix}`,
+        statusMessage,
         error: r.errors.length > 0 && r.evaluatedCount === 0 ? r.errors[0] : null,
       };
     }
@@ -654,12 +767,37 @@ export function useTriageStore({
     }
   }, [transport]);
 
+  const loadAiUsage = useCallback(async () => {
+    try {
+      const usage = await transport.getAiUsage();
+      dispatch({ type: "AI_USAGE_LOADED", usage });
+      return usage;
+    } catch {
+      return null;
+    }
+  }, [transport]);
+
+  const resetAiUsage = useCallback(async () => {
+    try {
+      const usage = await transport.resetAiUsage();
+      dispatch({ type: "AI_USAGE_LOADED", usage });
+      return usage;
+    } catch (err) {
+      dispatch({
+        type: "SET_ERROR",
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  }, [transport]);
+
   useEffect(() => {
     if (autoLoad) {
       void loadCatalog();
       void loadAiSettings();
+      void loadAiUsage();
     }
-  }, [autoLoad, loadAiSettings, loadCatalog]);
+  }, [autoLoad, loadAiSettings, loadAiUsage, loadCatalog]);
 
   useEffect(() => {
     if (!transport.onImportProgress) {
@@ -671,6 +809,32 @@ export function useTriageStore({
       .onImportProgress((evt) => {
         if (active) {
           dispatch({ type: "SET_IMPORT_PROGRESS", progress: evt });
+        }
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [transport]);
+
+  useEffect(() => {
+    if (!transport.onAiCullingProgress) {
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void transport
+      .onAiCullingProgress((evt) => {
+        if (active) {
+          dispatch({ type: "SET_AI_CULLING_PROGRESS", progress: evt });
         }
       })
       .then((fn) => {
@@ -839,7 +1003,8 @@ export function useTriageStore({
 
   const openAiSettings = useCallback(() => {
     dispatch({ type: "SET_AI_SETTINGS_OPEN", open: true });
-  }, []);
+    void loadAiUsage();
+  }, [loadAiUsage]);
 
   const closeAiSettings = useCallback(() => {
     dispatch({ type: "SET_AI_SETTINGS_OPEN", open: false });
@@ -873,8 +1038,7 @@ export function useTriageStore({
   const runAiCulling = useCallback(
     async (request: RunAiCullingRequest = {}) => {
       dispatch({
-        type: "SET_BUSY",
-        busy: true,
+        type: "SET_AI_CULLING_STARTED",
         statusMessage: request.intentPrompt
           ? `Reviewing photos ("${request.intentPrompt}")…`
           : "Reviewing photos…",
@@ -883,6 +1047,7 @@ export function useTriageStore({
         const report = await transport.runAiCulling(request);
         dispatch({ type: "AI_CULLING_COMPLETED", report });
         await loadCatalog(stateRef.current.filter);
+        await loadAiUsage();
         return report;
       } catch (err) {
         dispatch({
@@ -892,8 +1057,17 @@ export function useTriageStore({
         return null;
       }
     },
-    [loadCatalog, transport],
+    [loadAiUsage, loadCatalog, transport],
   );
+
+  const cancelAiCulling = useCallback(async () => {
+    dispatch({ type: "SET_AI_CANCELLING" });
+    try {
+      return await transport.cancelAiCulling();
+    } catch {
+      return false;
+    }
+  }, [transport]);
 
   const applyAiSuggestions = useCallback(
     async (request: ApplyAiSuggestionsRequest = {}) => {
@@ -983,6 +1157,7 @@ export function useTriageStore({
       try {
         const response = await transport.proposeMoods(request);
         dispatch({ type: "MOODS_LOADED", response });
+        void loadAiUsage();
         return response;
       } catch (err) {
         dispatch({ type: "SET_PROPOSING_MOODS", busy: false });
@@ -993,7 +1168,7 @@ export function useTriageStore({
         return null;
       }
     },
-    [transport],
+    [loadAiUsage, transport],
   );
 
   const copyRecipe = useCallback((recipe: EditRecipe) => {
@@ -1494,10 +1669,13 @@ export function useTriageStore({
     updateCulling,
     exportXmp,
     loadAiSettings,
+    loadAiUsage,
+    resetAiUsage,
     openAiSettings,
     closeAiSettings,
     saveAiSettings,
     runAiCulling,
+    cancelAiCulling,
     applyAiSuggestions,
     saveEditRecipe,
     resetEditRecipe,

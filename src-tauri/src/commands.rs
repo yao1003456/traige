@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::analysis::gemini::{MAX_AI_IMAGE_EDGE, MIN_AI_IMAGE_EDGE};
 use crate::analysis::{
@@ -15,7 +17,8 @@ use crate::error::TriageError;
 use crate::export;
 use crate::ingest::{self, ExifToolHook};
 use crate::models::{
-    normalize_path_str, now_epoch_ms, AiSettingsView, AnalysisResult, ApplyAiSuggestionsReport,
+    estimate_ai_cost_usd, normalize_path_str, now_epoch_ms, AiCullingProgressEvent,
+    AiSettingsView, AiTokenUsage, AiUsageSummary, AnalysisResult, ApplyAiSuggestionsReport,
     ApplyAiSuggestionsRequest, BatchExportJpegReport, BatchExportJpegRequest, CatalogSnapshot,
     ExportLutReport, ExportLutRequest, ExportTiffReport, ExportTiffRequest, ExportXmpReport,
     ExportXmpRequest, FilterQuery, ImportFolderReport, ImportFolderRequest, ImportProgressEvent,
@@ -36,6 +39,10 @@ const SETTING_OLLAMA_MODEL: &str = "ai.ollama.model";
 const SETTING_AI_MAX_EDGE: &str = "ai.max_image_edge";
 const SETTING_AI_AUTO_APPLY: &str = "ai.auto_apply_suggestions";
 const STANDALONE_AI_BATCH_SIZE: usize = 6;
+const GEMINI_AI_CONCURRENCY: usize = 3;
+const AI_MAX_RETRIES: usize = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS: u64 = 2_000;
+const MAX_RETRY_DELAY_MS: u64 = 15_000;
 
 pub fn import_folder_impl(
     state: &AppState,
@@ -532,14 +539,153 @@ fn unconfigured_provider_message(provider: &Arc<dyn AiProvider>) -> String {
     }
 }
 
+struct AiCullingRunGuard<'a> {
+    active: &'a AtomicBool,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> AiCullingRunGuard<'a> {
+    fn acquire(state: &'a AppState) -> Result<Self, TriageError> {
+        state
+            .ai_culling_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| {
+                TriageError::InvalidInput("Auto-culling is already running.".to_string())
+            })?;
+        state.ai_culling_cancel.store(false, Ordering::SeqCst);
+        Ok(Self {
+            active: &state.ai_culling_active,
+            cancel: &state.ai_culling_cancel,
+        })
+    }
+}
+
+impl Drop for AiCullingRunGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel.store(false, Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
+    }
+}
+
+fn is_fatal_ai_error(err: &TriageError) -> bool {
+    match err {
+        TriageError::NotConfigured(_) => true,
+        TriageError::AiProvider(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("http 401")
+                || lower.contains("http 403")
+                || lower.contains("http 404")
+                || lower.contains("authentication failed")
+                || lower.contains("api key not valid")
+        }
+        _ => false,
+    }
+}
+
+fn is_retryable_ai_error(err: &TriageError) -> bool {
+    match err {
+        TriageError::Network(_) => true,
+        TriageError::AiProvider(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("429")
+                || lower.contains("rate limit")
+                || lower.contains("resource_exhausted")
+                || lower.contains("http 500")
+                || lower.contains("http 502")
+                || lower.contains("http 503")
+                || lower.contains("http 504")
+                || lower.contains("unavailable")
+                || lower.contains("overloaded")
+        }
+        _ => false,
+    }
+}
+
+fn sleep_with_cancel(delay_ms: u64, cancel: &AtomicBool) -> bool {
+    let mut remaining = delay_ms;
+    while remaining > 0 {
+        if cancel.load(Ordering::SeqCst) {
+            return true;
+        }
+        let slice = remaining.min(50);
+        std::thread::sleep(Duration::from_millis(slice));
+        remaining -= slice;
+    }
+    cancel.load(Ordering::SeqCst)
+}
+
+#[derive(Default)]
+struct CullingAccumulator {
+    completed_photos: usize,
+    evaluated_count: usize,
+    bursts_evaluated: usize,
+    auto_applied_count: usize,
+    api_calls: usize,
+    usage: AiTokenUsage,
+    estimated_cost_usd: f64,
+    errors: Vec<String>,
+}
+
+impl CullingAccumulator {
+    fn snapshot_event(
+        &self,
+        stage: &str,
+        total: usize,
+        skipped_count: usize,
+        current_note: Option<String>,
+    ) -> AiCullingProgressEvent {
+        AiCullingProgressEvent {
+            stage: stage.to_string(),
+            completed: self.completed_photos.min(total),
+            total,
+            evaluated_count: self.evaluated_count,
+            skipped_count,
+            bursts_evaluated: self.bursts_evaluated,
+            error_count: self.errors.len(),
+            api_calls: self.api_calls,
+            input_tokens: self.usage.input_tokens,
+            output_tokens: self.usage.output_tokens,
+            total_tokens: self.usage.total_tokens,
+            estimated_cost_usd: self.estimated_cost_usd,
+            current_note,
+        }
+    }
+}
+
+struct CullingWorkUnit {
+    burst_group_id: Option<String>,
+    members: Vec<(PhotoItem, AiEvaluationRequest)>,
+}
+
 pub fn run_ai_culling_impl(
     state: &AppState,
     request: RunAiCullingRequest,
+) -> Result<RunAiCullingReport, TriageError> {
+    run_ai_culling_with_progress(state, request, None)
+}
+
+pub fn run_ai_culling_with_progress(
+    state: &AppState,
+    request: RunAiCullingRequest,
+    on_progress: Option<&(dyn Fn(AiCullingProgressEvent) + Send + Sync)>,
+) -> Result<RunAiCullingReport, TriageError> {
+    run_ai_culling_internal(state, request, on_progress, DEFAULT_RETRY_BASE_DELAY_MS)
+}
+
+fn run_ai_culling_internal(
+    state: &AppState,
+    request: RunAiCullingRequest,
+    on_progress: Option<&(dyn Fn(AiCullingProgressEvent) + Send + Sync)>,
+    retry_base_delay_ms: u64,
 ) -> Result<RunAiCullingReport, TriageError> {
     let provider = state.current_ai_provider()?;
     if !provider.is_configured() {
         return Err(TriageError::NotConfigured(unconfigured_provider_message(&provider)));
     }
+
+    let _run_guard = AiCullingRunGuard::acquire(state)?;
+    let cancel_flag = &state.ai_culling_cancel;
+    let fatal_abort = AtomicBool::new(false);
 
     let settings = resolve_ai_settings(&state.repo);
     let auto_apply = request
@@ -578,7 +724,8 @@ pub fn run_ai_culling_impl(
         .collect();
 
     let mut skipped_count = 0usize;
-    let mut burst_buckets: BTreeMap<String, Vec<(PhotoItem, AiEvaluationRequest)>> = BTreeMap::new();
+    let mut burst_buckets: BTreeMap<String, Vec<(PhotoItem, AiEvaluationRequest)>> =
+        BTreeMap::new();
     let mut standalone: Vec<(PhotoItem, AiEvaluationRequest)> = Vec::new();
 
     for item in scoped_items {
@@ -603,104 +750,274 @@ pub fn run_ai_culling_impl(
     }
 
     // Single-photo bursts in the current selection get evaluated alongside standalone photos.
-    let mut multi_bursts: Vec<(String, Vec<(PhotoItem, AiEvaluationRequest)>)> = Vec::new();
+    let mut burst_units: Vec<CullingWorkUnit> = Vec::new();
     for (gid, members) in burst_buckets {
         if members.len() >= 2 {
-            multi_bursts.push((gid, members));
+            burst_units.push(CullingWorkUnit {
+                burst_group_id: Some(gid),
+                members,
+            });
         } else {
             standalone.extend(members);
         }
     }
 
-    let mut evaluated_count = 0usize;
-    let mut bursts_evaluated = 0usize;
-    let mut auto_applied_count = 0usize;
-    let mut errors = Vec::new();
+    let standalone_units: Vec<CullingWorkUnit> = standalone
+        .chunks(STANDALONE_AI_BATCH_SIZE)
+        .map(|chunk| CullingWorkUnit {
+            burst_group_id: None,
+            members: chunk.to_vec(),
+        })
+        .collect();
 
-    // 1. Evaluate multi-image bursts side-by-side (1 Gemini call per burst)
-    for (gid, members) in multi_bursts {
-        let reqs: Vec<AiEvaluationRequest> = members.iter().map(|(_, r)| r.clone()).collect();
-        match provider.evaluate_batch(&AiBatchEvaluationRequest {
-            items: reqs,
-            burst_group_id: Some(gid.clone()),
-            intent_prompt: intent_prompt.clone(),
-        }) {
-            Ok(batch_res) => {
-                state.repo.upsert_ai_evaluations(&batch_res.evaluations)?;
-                evaluated_count += batch_res.evaluations.len();
-                bursts_evaluated += 1;
+    let total_to_evaluate: usize = burst_units.iter().map(|u| u.members.len()).sum::<usize>()
+        + standalone_units
+            .iter()
+            .map(|u| u.members.len())
+            .sum::<usize>();
 
-                if auto_apply {
-                    for eval in &batch_res.evaluations {
-                        if let Some((item, _)) =
-                            members.iter().find(|(p, _)| p.asset.id == eval.photo_id)
-                        {
-                            if item.asset.pick_flag == PickFlag::Unflagged && item.asset.rating == 0
-                            {
-                                state.repo.update_culling(&UpdateCullingInput {
-                                    photo_id: eval.photo_id.clone(),
-                                    pick_flag: Some(eval.suggested_pick),
-                                    rating: Some(eval.suggested_rating),
-                                    color_label: None,
-                                })?;
-                                auto_applied_count += 1;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                errors.push(format!("Burst {gid}: {err}"));
-            }
-        }
+    let provider_id = provider.provider_id().to_string();
+    let model_id = provider.model_id();
+    let concurrency = if provider.provider_id() == "gemini" {
+        GEMINI_AI_CONCURRENCY
+    } else {
+        1
+    };
+
+    let acc = Mutex::new(CullingAccumulator::default());
+
+    if let Some(cb) = on_progress {
+        let evt = acc
+            .lock()
+            .unwrap()
+            .snapshot_event("running", total_to_evaluate, skipped_count, None);
+        cb(evt);
     }
 
-    // 2. Evaluate standalone photos in compact batches
-    for chunk in standalone.chunks(STANDALONE_AI_BATCH_SIZE) {
-        let reqs: Vec<AiEvaluationRequest> = chunk.iter().map(|(_, r)| r.clone()).collect();
-        match provider.evaluate_batch(&AiBatchEvaluationRequest {
-            items: reqs,
-            burst_group_id: None,
-            intent_prompt: intent_prompt.clone(),
-        }) {
-            Ok(batch_res) => {
-                state.repo.upsert_ai_evaluations(&batch_res.evaluations)?;
-                evaluated_count += batch_res.evaluations.len();
+    let process_phase = |units: &[CullingWorkUnit]| {
+        if units.is_empty() || cancel_flag.load(Ordering::SeqCst) || fatal_abort.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let worker_count = concurrency.min(units.len()).max(1);
+        let next_idx = AtomicUsize::new(0);
 
-                if auto_apply {
-                    for eval in &batch_res.evaluations {
-                        if let Some((item, _)) =
-                            chunk.iter().find(|(p, _)| p.asset.id == eval.photo_id)
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    if cancel_flag.load(Ordering::SeqCst) || fatal_abort.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let idx = next_idx.fetch_add(1, Ordering::SeqCst);
+                    if idx >= units.len() {
+                        break;
+                    }
+                    let unit = &units[idx];
+                    let unit_len = unit.members.len();
+                    let is_burst = unit.burst_group_id.is_some();
+                    let reqs: Vec<AiEvaluationRequest> =
+                        unit.members.iter().map(|(_, r)| r.clone()).collect();
+                    let batch_req = AiBatchEvaluationRequest {
+                        items: reqs,
+                        burst_group_id: unit.burst_group_id.clone(),
+                        intent_prompt: intent_prompt.clone(),
+                    };
+
+                    let mut attempt = 0usize;
+                    let mut was_cancelled_during_retry = false;
+                    let batch_outcome = loop {
+                        if cancel_flag.load(Ordering::SeqCst) || fatal_abort.load(Ordering::SeqCst)
                         {
-                            if item.asset.pick_flag == PickFlag::Unflagged && item.asset.rating == 0
+                            was_cancelled_during_retry = true;
+                            break Err(TriageError::Internal("cancelled".to_string()));
+                        }
+                        match provider.evaluate_batch(&batch_req) {
+                            Ok(res) => break Ok(res),
+                            Err(err) => {
+                                if is_retryable_ai_error(&err) && attempt < AI_MAX_RETRIES {
+                                    let exp = 1u64 << attempt;
+                                    let delay_ms = retry_base_delay_ms
+                                        .saturating_mul(exp)
+                                        .min(MAX_RETRY_DELAY_MS);
+                                    attempt += 1;
+                                    if let Some(cb) = on_progress {
+                                        let delay_label = if delay_ms >= 1000 {
+                                            format!("{:.0}s", (delay_ms as f64 / 1000.0).ceil())
+                                        } else {
+                                            format!("{delay_ms}ms")
+                                        };
+                                        let note = format!(
+                                            "Rate limit / transient error — retrying in {delay_label} (attempt {attempt}/{AI_MAX_RETRIES})…"
+                                        );
+                                        let evt = acc.lock().unwrap().snapshot_event(
+                                            "rate_limited",
+                                            total_to_evaluate,
+                                            skipped_count,
+                                            Some(note),
+                                        );
+                                        cb(evt);
+                                    }
+                                    if sleep_with_cancel(delay_ms, cancel_flag) {
+                                        was_cancelled_during_retry = true;
+                                        break Err(TriageError::Internal("cancelled".to_string()));
+                                    }
+                                    continue;
+                                }
+                                break Err(err);
+                            }
+                        }
+                    };
+
+                    if was_cancelled_during_retry {
+                        break;
+                    }
+
+                    match batch_outcome {
+                        Ok(batch_res) => {
+                            let eval_count = batch_res.evaluations.len();
+                            let batch_usage = batch_res.usage;
+                            let batch_cost =
+                                estimate_ai_cost_usd(&provider_id, &model_id, batch_usage);
+                            let mut applied_now = 0usize;
+                            let mut persist_err: Option<String> = None;
+
+                            if let Err(err) = state.repo.upsert_ai_evaluations(&batch_res.evaluations)
                             {
-                                state.repo.update_culling(&UpdateCullingInput {
-                                    photo_id: eval.photo_id.clone(),
-                                    pick_flag: Some(eval.suggested_pick),
-                                    rating: Some(eval.suggested_rating),
-                                    color_label: None,
-                                })?;
-                                auto_applied_count += 1;
+                                persist_err = Some(err.to_string());
+                            } else {
+                                if auto_apply {
+                                    for eval in &batch_res.evaluations {
+                                        if let Some((item, _)) = unit
+                                            .members
+                                            .iter()
+                                            .find(|(p, _)| p.asset.id == eval.photo_id)
+                                        {
+                                            if item.asset.pick_flag == PickFlag::Unflagged
+                                                && item.asset.rating == 0
+                                            {
+                                                match state.repo.update_culling(&UpdateCullingInput {
+                                                    photo_id: eval.photo_id.clone(),
+                                                    pick_flag: Some(eval.suggested_pick),
+                                                    rating: Some(eval.suggested_rating),
+                                                    color_label: None,
+                                                }) {
+                                                    Ok(_) => applied_now += 1,
+                                                    Err(err) => {
+                                                        persist_err = Some(err.to_string());
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let _ = state.repo.record_ai_usage(
+                                    1,
+                                    eval_count as u64,
+                                    0,
+                                    batch_usage,
+                                    batch_cost,
+                                );
+                            }
+
+                            let evt = {
+                                let mut guard = acc.lock().unwrap();
+                                guard.completed_photos += unit_len;
+                                guard.api_calls += 1;
+                                guard.usage.add_assign(batch_usage);
+                                guard.estimated_cost_usd += batch_cost;
+                                if let Some(msg) = persist_err {
+                                    guard.errors.push(msg);
+                                } else {
+                                    guard.evaluated_count += eval_count;
+                                    if is_burst {
+                                        guard.bursts_evaluated += 1;
+                                    }
+                                    guard.auto_applied_count += applied_now;
+                                }
+                                let stage = if cancel_flag.load(Ordering::SeqCst) {
+                                    "cancelling"
+                                } else {
+                                    "running"
+                                };
+                                guard.snapshot_event(stage, total_to_evaluate, skipped_count, None)
+                            };
+                            if let Some(cb) = on_progress {
+                                cb(evt);
+                            }
+                        }
+                        Err(err) => {
+                            let fatal = is_fatal_ai_error(&err);
+                            if fatal {
+                                fatal_abort.store(true, Ordering::SeqCst);
+                            }
+                            let label = match &unit.burst_group_id {
+                                Some(gid) => format!("Burst {gid}: {err}"),
+                                None => format!("Batch evaluation failed: {err}"),
+                            };
+                            let evt = {
+                                let mut guard = acc.lock().unwrap();
+                                guard.completed_photos += unit_len;
+                                guard.errors.push(label);
+                                guard.snapshot_event(
+                                    "running",
+                                    total_to_evaluate,
+                                    skipped_count,
+                                    None,
+                                )
+                            };
+                            if let Some(cb) = on_progress {
+                                cb(evt);
+                            }
+                            if fatal {
+                                break;
                             }
                         }
                     }
-                }
+                });
             }
-            Err(err) => {
-                errors.push(format!("Batch evaluation failed: {err}"));
-            }
-        }
+        });
+    };
+
+    // 1. Evaluate multi-image bursts first (side-by-side per burst), then 2. standalone batches.
+    process_phase(&burst_units);
+    process_phase(&standalone_units);
+
+    let cancelled = cancel_flag.load(Ordering::SeqCst);
+    let final_acc = acc.into_inner().unwrap();
+
+    if let Some(cb) = on_progress {
+        let stage = if cancelled { "cancelled" } else { "completed" };
+        cb(final_acc.snapshot_event(stage, total_to_evaluate, skipped_count, None));
     }
 
     Ok(RunAiCullingReport {
-        provider_id: provider.provider_id().to_string(),
-        model_id: provider.model_id(),
-        evaluated_count,
+        provider_id,
+        model_id,
+        evaluated_count: final_acc.evaluated_count,
         skipped_count,
-        bursts_evaluated,
-        auto_applied_count,
-        errors,
+        bursts_evaluated: final_acc.bursts_evaluated,
+        auto_applied_count: final_acc.auto_applied_count,
+        errors: final_acc.errors,
+        cancelled,
+        api_calls: final_acc.api_calls,
+        input_tokens: final_acc.usage.input_tokens,
+        output_tokens: final_acc.usage.output_tokens,
+        total_tokens: final_acc.usage.total_tokens,
+        estimated_cost_usd: final_acc.estimated_cost_usd,
     })
+}
+
+pub fn cancel_ai_culling_impl(state: &AppState) -> bool {
+    state.request_cancel_ai_culling()
+}
+
+pub fn get_ai_usage_impl(state: &AppState) -> Result<AiUsageSummary, TriageError> {
+    state.repo.get_ai_usage()
+}
+
+pub fn reset_ai_usage_impl(state: &AppState) -> Result<AiUsageSummary, TriageError> {
+    state.repo.reset_ai_usage()
 }
 
 pub fn apply_ai_suggestions_impl(
@@ -818,6 +1135,10 @@ pub fn propose_moods_impl(
     })?;
 
     state.repo.upsert_mood_proposals(&response)?;
+    let mood_cost = estimate_ai_cost_usd(&response.provider_id, &response.model_id, response.usage);
+    let _ = state
+        .repo
+        .record_ai_usage(1, 0, 1, response.usage, mood_cost);
     Ok(response)
 }
 
@@ -1024,13 +1345,36 @@ pub fn save_ai_settings(
 
 #[tauri::command]
 pub async fn run_ai_culling(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     request: RunAiCullingRequest,
 ) -> Result<RunAiCullingReport, TriageError> {
+    use tauri::Emitter;
+
     let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || run_ai_culling_impl(&app_state, request))
-        .await
-        .map_err(|err| TriageError::Internal(format!("AI culling task failed: {err}")))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let emit_cb = move |evt: AiCullingProgressEvent| {
+            let _ = app.emit("triage://ai-culling-progress", &evt);
+        };
+        run_ai_culling_with_progress(&app_state, request, Some(&emit_cb))
+    })
+    .await
+    .map_err(|err| TriageError::Internal(format!("AI culling task failed: {err}")))?
+}
+
+#[tauri::command]
+pub fn cancel_ai_culling(state: tauri::State<'_, AppState>) -> bool {
+    cancel_ai_culling_impl(&state)
+}
+
+#[tauri::command]
+pub fn get_ai_usage(state: tauri::State<'_, AppState>) -> Result<AiUsageSummary, TriageError> {
+    get_ai_usage_impl(&state)
+}
+
+#[tauri::command]
+pub fn reset_ai_usage(state: tauri::State<'_, AppState>) -> Result<AiUsageSummary, TriageError> {
+    reset_ai_usage_impl(&state)
 }
 
 #[tauri::command]
@@ -1204,6 +1548,7 @@ mod tests {
                     },
                 ],
                 generated_at_ms: now_epoch_ms(),
+                usage: AiTokenUsage::default(),
             })
         }
     }
@@ -1547,5 +1892,304 @@ mod tests {
             .find(|p| p.asset.id == "other")
             .unwrap();
         assert!(other.edit_recipe.is_none());
+    }
+
+    fn make_eval_for(photo_id: &str, score: f32) -> crate::models::AiEvaluationResult {
+        crate::models::AiEvaluationResult {
+            photo_id: photo_id.to_string(),
+            provider_id: "gemini".to_string(),
+            model_id: "gemini-3.5-flash-lite".to_string(),
+            aesthetic_score: score,
+            focus_subject_ok: true,
+            suggested_pick: PickFlag::Pick,
+            suggested_rating: 4,
+            has_faces: false,
+            face_count: 0,
+            eyes_closed: false,
+            smile_quality: crate::models::SmileQuality::None,
+            gaze_direction: crate::models::GazeDirection::None,
+            head_angle: crate::models::HeadAngle::None,
+            framing_notes: String::new(),
+            rationale: "Sharp test frame".to_string(),
+            tags: vec!["sharp".to_string()],
+            burst_ai_rank: None,
+            evaluated_at_ms: now_epoch_ms(),
+        }
+    }
+
+    #[test]
+    fn ai_culling_retries_429_persists_usage_and_resets_cleanly() {
+        struct RetryOnceProvider {
+            attempts: AtomicUsize,
+        }
+
+        impl AiProvider for RetryOnceProvider {
+            fn provider_id(&self) -> &'static str {
+                "gemini"
+            }
+            fn model_id(&self) -> String {
+                "gemini-3.5-flash-lite".to_string()
+            }
+            fn is_configured(&self) -> bool {
+                true
+            }
+            fn evaluate(
+                &self,
+                request: &AiEvaluationRequest,
+            ) -> Result<crate::models::AiEvaluationResult, TriageError> {
+                Ok(make_eval_for(&request.photo_id, 8.2))
+            }
+            fn evaluate_batch(
+                &self,
+                request: &AiBatchEvaluationRequest,
+            ) -> Result<crate::analysis::AiBatchEvaluationResult, TriageError> {
+                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    return Err(TriageError::AiProvider(
+                        "Gemini rate limit exceeded (HTTP 429): wait a moment and retry."
+                            .to_string(),
+                    ));
+                }
+                Ok(crate::analysis::AiBatchEvaluationResult {
+                    evaluations: request
+                        .items
+                        .iter()
+                        .map(|i| make_eval_for(&i.photo_id, 8.5))
+                        .collect(),
+                    burst_winner_photo_id: None,
+                    usage: AiTokenUsage {
+                        input_tokens: 1_200,
+                        output_tokens: 300,
+                        total_tokens: 1_500,
+                    },
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let p1 = dir.path().join("p1.jpg");
+        std::fs::write(&p1, build_synthetic_jpeg(32, 32, |_, _| [120, 120, 120], None)).unwrap();
+
+        let repo = CatalogRepository::open_in_memory().unwrap();
+        repo.upsert_assets(&[make_test_asset("p1", "p1.jpg", &p1)])
+            .unwrap();
+
+        let provider = Arc::new(RetryOnceProvider {
+            attempts: AtomicUsize::new(0),
+        });
+        let state = AppState::new(
+            repo,
+            dir.path().to_path_buf(),
+            Arc::new(MissingCodecHeicDecoder),
+        )
+        .with_ai_provider(provider.clone());
+
+        let events = Mutex::new(Vec::<AiCullingProgressEvent>::new());
+        let cb = |e: AiCullingProgressEvent| events.lock().unwrap().push(e);
+
+        let report = run_ai_culling_internal(
+            &state,
+            RunAiCullingRequest {
+                skip_already_evaluated: Some(true),
+                ..Default::default()
+            },
+            Some(&cb),
+            5,
+        )
+        .unwrap();
+
+        assert_eq!(provider.attempts.load(Ordering::SeqCst), 2);
+        assert!(!report.cancelled);
+        assert_eq!(report.evaluated_count, 1);
+        assert_eq!(report.api_calls, 1);
+        assert_eq!(report.input_tokens, 1_200);
+        assert_eq!(report.output_tokens, 300);
+        assert_eq!(report.total_tokens, 1_500);
+        assert!(report.estimated_cost_usd > 0.0);
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.stage == "rate_limited"));
+
+        let usage = get_ai_usage_impl(&state).unwrap();
+        assert_eq!(usage.total_requests, 1);
+        assert_eq!(usage.total_photos_evaluated, 1);
+        assert_eq!(usage.total_tokens, 1_500);
+
+        let reset = reset_ai_usage_impl(&state).unwrap();
+        assert_eq!(reset.total_requests, 0);
+        assert_eq!(reset.total_tokens, 0);
+        assert_eq!(reset.estimated_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn ai_culling_runs_concurrently_cancels_cleanly_and_resumes_skipping_evaluated() {
+        struct ConcurrentCancelProvider {
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            completed_calls: AtomicUsize,
+            state_cancel: Arc<AtomicBool>,
+        }
+
+        impl AiProvider for ConcurrentCancelProvider {
+            fn provider_id(&self) -> &'static str {
+                "gemini"
+            }
+            fn model_id(&self) -> String {
+                "gemini-3.5-flash-lite".to_string()
+            }
+            fn is_configured(&self) -> bool {
+                true
+            }
+            fn evaluate(
+                &self,
+                request: &AiEvaluationRequest,
+            ) -> Result<crate::models::AiEvaluationResult, TriageError> {
+                Ok(make_eval_for(&request.photo_id, 7.0))
+            }
+            fn evaluate_batch(
+                &self,
+                request: &AiBatchEvaluationRequest,
+            ) -> Result<crate::analysis::AiBatchEvaluationResult, TriageError> {
+                let now_in = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now_in, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(60));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                let done = self.completed_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if done == 1 {
+                    self.state_cancel.store(true, Ordering::SeqCst);
+                }
+                Ok(crate::analysis::AiBatchEvaluationResult {
+                    evaluations: request
+                        .items
+                        .iter()
+                        .map(|i| make_eval_for(&i.photo_id, 8.0))
+                        .collect(),
+                    burst_winner_photo_id: None,
+                    usage: AiTokenUsage {
+                        input_tokens: 100 * request.items.len() as u64,
+                        output_tokens: 20 * request.items.len() as u64,
+                        total_tokens: 120 * request.items.len() as u64,
+                    },
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        // 30 standalone photos => 5 batches of 6
+        let mut assets = Vec::new();
+        for i in 0..30 {
+            let p = dir.path().join(format!("img_{i:02}.jpg"));
+            std::fs::write(&p, build_synthetic_jpeg(16, 16, |_, _| [100, 100, 100], None)).unwrap();
+            assets.push(make_test_asset(&format!("p{i:02}"), &format!("img_{i:02}.jpg"), &p));
+        }
+
+        let repo = CatalogRepository::open_in_memory().unwrap();
+        repo.upsert_assets(&assets).unwrap();
+
+        let state = AppState::new(
+            repo,
+            dir.path().to_path_buf(),
+            Arc::new(MissingCodecHeicDecoder),
+        );
+        let provider = Arc::new(ConcurrentCancelProvider {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            completed_calls: AtomicUsize::new(0),
+            state_cancel: Arc::clone(&state.ai_culling_cancel),
+        });
+        let state = state.with_ai_provider(provider.clone());
+
+        let first = run_ai_culling_impl(
+            &state,
+            RunAiCullingRequest {
+                skip_already_evaluated: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(first.cancelled);
+        assert!(provider.max_in_flight.load(Ordering::SeqCst) >= 2);
+        assert!(first.evaluated_count >= 6);
+        assert!(first.evaluated_count < 30);
+
+        // Resume with skip_already_evaluated: true — should skip already saved photos
+        let second = run_ai_culling_impl(
+            &state,
+            RunAiCullingRequest {
+                skip_already_evaluated: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!second.cancelled);
+        assert_eq!(second.skipped_count, first.evaluated_count);
+        assert_eq!(first.evaluated_count + second.evaluated_count, 30);
+    }
+
+    #[test]
+    fn ai_culling_aborts_early_on_fatal_401() {
+        struct AuthFailProvider {
+            calls: AtomicUsize,
+        }
+
+        impl AiProvider for AuthFailProvider {
+            fn provider_id(&self) -> &'static str {
+                "ollama" // concurrency=1 makes exact call count deterministic
+            }
+            fn model_id(&self) -> String {
+                "llama3.2-vision".to_string()
+            }
+            fn is_configured(&self) -> bool {
+                true
+            }
+            fn evaluate(
+                &self,
+                request: &AiEvaluationRequest,
+            ) -> Result<crate::models::AiEvaluationResult, TriageError> {
+                Err(TriageError::AiProvider(format!(
+                    "Gemini authentication failed (HTTP 401): {}",
+                    request.photo_id
+                )))
+            }
+            fn evaluate_batch(
+                &self,
+                _request: &AiBatchEvaluationRequest,
+            ) -> Result<crate::analysis::AiBatchEvaluationResult, TriageError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(TriageError::AiProvider(
+                    "Gemini authentication failed (HTTP 401): check your API key.".to_string(),
+                ))
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let mut assets = Vec::new();
+        for i in 0..18 {
+            let p = dir.path().join(format!("a_{i:02}.jpg"));
+            std::fs::write(&p, build_synthetic_jpeg(16, 16, |_, _| [100, 100, 100], None)).unwrap();
+            assets.push(make_test_asset(&format!("a{i:02}"), &format!("a_{i:02}.jpg"), &p));
+        }
+
+        let repo = CatalogRepository::open_in_memory().unwrap();
+        repo.upsert_assets(&assets).unwrap();
+
+        let provider = Arc::new(AuthFailProvider {
+            calls: AtomicUsize::new(0),
+        });
+        let state = AppState::new(
+            repo,
+            dir.path().to_path_buf(),
+            Arc::new(MissingCodecHeicDecoder),
+        )
+        .with_ai_provider(provider.clone());
+
+        let report = run_ai_culling_impl(&state, RunAiCullingRequest::default()).unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(report.evaluated_count, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].contains("401"));
     }
 }

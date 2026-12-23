@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tauri::Manager;
@@ -16,6 +17,8 @@ pub struct AppState {
     pub cache_root: PathBuf,
     pub heic_decoder: Arc<dyn HeicDecoder>,
     pub ai_provider: Arc<RwLock<Arc<dyn AiProvider>>>,
+    pub ai_culling_active: Arc<AtomicBool>,
+    pub ai_culling_cancel: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -30,7 +33,14 @@ impl AppState {
             cache_root,
             heic_decoder,
             ai_provider: Arc::new(RwLock::new(provider)),
+            ai_culling_active: Arc::new(AtomicBool::new(false)),
+            ai_culling_cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn request_cancel_ai_culling(&self) -> bool {
+        self.ai_culling_cancel.store(true, Ordering::SeqCst);
+        self.ai_culling_active.load(Ordering::SeqCst)
     }
 
     pub fn with_ai_provider(self, provider: Arc<dyn AiProvider>) -> Self {
@@ -89,6 +99,9 @@ pub fn run() {
             commands::get_ai_settings,
             commands::save_ai_settings,
             commands::run_ai_culling,
+            commands::cancel_ai_culling,
+            commands::get_ai_usage,
+            commands::reset_ai_usage,
             commands::apply_ai_suggestions,
             commands::save_edit_recipe,
             commands::reset_edit_recipe,

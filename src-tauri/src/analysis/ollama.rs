@@ -1,6 +1,9 @@
 use serde_json::{json, Value};
 
-use crate::analysis::ai_provider::{AiEvaluationRequest, AiMoodRequest, AiProvider};
+use crate::analysis::ai_provider::{
+    AiBatchEvaluationRequest, AiBatchEvaluationResult, AiEvaluationRequest, AiMoodRequest,
+    AiProvider,
+};
 use crate::analysis::gemini::{
     build_culling_system_prompt, build_mood_prompt, encode_preview_jpeg_base64,
     format_frame_metadata_line, parse_mood_proposals_response, parse_structured_culling_response,
@@ -8,7 +11,7 @@ use crate::analysis::gemini::{
     MAX_AI_IMAGE_EDGE, MIN_AI_IMAGE_EDGE,
 };
 use crate::error::TriageError;
-use crate::models::{AiEvaluationResult, AiMoodResponse};
+use crate::models::{AiEvaluationResult, AiMoodResponse, AiTokenUsage};
 
 pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_OLLAMA_MODEL: &str = "llama3.2-vision";
@@ -94,7 +97,7 @@ impl<T: GeminiHttpTransport + 'static> OllamaProvider<T> {
         prompt: &str,
         image_b64: String,
         temperature: f32,
-    ) -> Result<String, TriageError> {
+    ) -> Result<(String, AiTokenUsage), TriageError> {
         if !self.is_configured() {
             return Err(TriageError::NotConfigured(
                 "Ollama endpoint and model must be configured in AI Settings.".to_string(),
@@ -134,7 +137,36 @@ impl<T: GeminiHttpTransport + 'static> OllamaProvider<T> {
             )));
         }
 
-        extract_ollama_message_content(&response.body)
+        let usage = extract_ollama_usage(&response.body);
+        let content = extract_ollama_message_content(&response.body)?;
+        Ok((content, usage))
+    }
+
+    fn evaluate_with_usage(
+        &self,
+        request: &AiEvaluationRequest,
+    ) -> Result<(AiEvaluationResult, AiTokenUsage), TriageError> {
+        let system_prompt =
+            build_culling_system_prompt(false, request.prompt_profile.as_deref());
+        let frame_desc = format_frame_metadata_line(0, 1, request);
+        let prompt = format!("{system_prompt}\n\n{frame_desc}");
+        let b64 = encode_preview_jpeg_base64(&request.preview_path, self.config.max_image_edge)?;
+
+        let (raw_text, usage) = self.post_chat_json(&prompt, b64, 0.2)?;
+        let batch = parse_structured_culling_response(
+            &raw_text,
+            std::slice::from_ref(request),
+            false,
+            self.provider_id(),
+            &self.config.model,
+        )?;
+        let eval = batch.evaluations.into_iter().next().ok_or_else(|| {
+            TriageError::AiProvider(format!(
+                "Ollama returned no evaluation for photo {}",
+                request.photo_id
+            ))
+        })?;
+        Ok((eval, usage))
     }
 }
 
@@ -152,38 +184,81 @@ impl<T: GeminiHttpTransport + 'static> AiProvider for OllamaProvider<T> {
     }
 
     fn evaluate(&self, request: &AiEvaluationRequest) -> Result<AiEvaluationResult, TriageError> {
-        let system_prompt =
-            build_culling_system_prompt(false, request.prompt_profile.as_deref());
-        let frame_desc = format_frame_metadata_line(0, 1, request);
-        let prompt = format!("{system_prompt}\n\n{frame_desc}");
-        let b64 = encode_preview_jpeg_base64(&request.preview_path, self.config.max_image_edge)?;
+        let (eval, _usage) = self.evaluate_with_usage(request)?;
+        Ok(eval)
+    }
 
-        let raw_text = self.post_chat_json(&prompt, b64, 0.2)?;
-        let batch = parse_structured_culling_response(
-            &raw_text,
-            std::slice::from_ref(request),
-            false,
-            self.provider_id(),
-            &self.config.model,
-        )?;
-        batch.evaluations.into_iter().next().ok_or_else(|| {
-            TriageError::AiProvider(format!(
-                "Ollama returned no evaluation for photo {}",
-                request.photo_id
-            ))
+    fn evaluate_batch(
+        &self,
+        request: &AiBatchEvaluationRequest,
+    ) -> Result<AiBatchEvaluationResult, TriageError> {
+        let mut evaluations = Vec::with_capacity(request.items.len());
+        let mut total_usage = AiTokenUsage::default();
+        for item in &request.items {
+            let mut single = item.clone();
+            if single.prompt_profile.is_none() {
+                single.prompt_profile = request.intent_prompt.clone();
+            }
+            let (eval, usage) = self.evaluate_with_usage(&single)?;
+            evaluations.push(eval);
+            total_usage.add_assign(usage);
+        }
+
+        let burst_winner_photo_id = if request.burst_group_id.is_some() && !evaluations.is_empty() {
+            let mut indices: Vec<usize> = (0..evaluations.len()).collect();
+            indices.sort_by(|&a, &b| {
+                evaluations[b]
+                    .aesthetic_score
+                    .total_cmp(&evaluations[a].aesthetic_score)
+                    .then_with(|| evaluations[a].eyes_closed.cmp(&evaluations[b].eyes_closed))
+                    .then_with(|| evaluations[a].photo_id.cmp(&evaluations[b].photo_id))
+            });
+            for (rank_idx, eval_idx) in indices.iter().enumerate() {
+                evaluations[*eval_idx].burst_ai_rank = Some((rank_idx + 1) as u32);
+            }
+            Some(evaluations[indices[0]].photo_id.clone())
+        } else {
+            None
+        };
+
+        Ok(AiBatchEvaluationResult {
+            evaluations,
+            burst_winner_photo_id,
+            usage: total_usage,
         })
     }
 
     fn propose_moods(&self, request: &AiMoodRequest) -> Result<AiMoodResponse, TriageError> {
         let prompt = build_mood_prompt(request);
         let b64 = encode_preview_jpeg_base64(&request.preview_path, self.config.max_image_edge)?;
-        let raw_text = self.post_chat_json(&prompt, b64, 0.35)?;
-        parse_mood_proposals_response(
+        let (raw_text, usage) = self.post_chat_json(&prompt, b64, 0.35)?;
+        let mut mood_res = parse_mood_proposals_response(
             &raw_text,
             &request.photo_id,
             self.provider_id(),
             &self.config.model,
-        )
+        )?;
+        mood_res.usage = usage;
+        Ok(mood_res)
+    }
+}
+
+fn extract_ollama_usage(response_body: &str) -> AiTokenUsage {
+    let Ok(parsed) = serde_json::from_str::<Value>(response_body) else {
+        return AiTokenUsage::default();
+    };
+    let input_tokens = parsed
+        .get("prompt_eval_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_tokens = parsed
+        .get("eval_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    AiTokenUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens: input_tokens.saturating_add(output_tokens),
     }
 }
 
@@ -432,6 +507,19 @@ mod tests {
 
         assert_eq!(batch.burst_winner_photo_id.as_deref(), Some("p2"));
         assert_eq!(batch.evaluations.len(), 2);
+        assert_eq!(batch.usage.total_tokens, 0);
+
+        // Verify prompt_eval_count / eval_count extraction
+        let parsed_usage = extract_ollama_usage(
+            r#"{"prompt_eval_count": 900, "eval_count": 210, "message": {"content": "{}"}}"#,
+        );
+        assert_eq!(parsed_usage.input_tokens, 900);
+        assert_eq!(parsed_usage.output_tokens, 210);
+        assert_eq!(parsed_usage.total_tokens, 1110);
+        assert_eq!(
+            crate::models::estimate_ai_cost_usd("ollama", "llama3.2-vision", parsed_usage),
+            0.0
+        );
         assert_eq!(batch.evaluations[0].provider_id, "ollama");
         assert_eq!(batch.evaluations[0].burst_ai_rank, Some(2));
         assert_eq!(batch.evaluations[1].burst_ai_rank, Some(1));

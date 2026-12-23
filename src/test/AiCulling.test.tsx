@@ -262,4 +262,156 @@ describe("Phase 2 Gemini AI Culling UI", () => {
       );
     });
   });
+
+  it("skips evaluated photos on toolbar Auto-Cull, allows live cancel, and tracks/resets API usage", async () => {
+    const user = userEvent.setup();
+    const { photos, burstGroups } = createSampleCatalog();
+
+    const seenSkipFlags: Array<boolean | undefined> = [];
+    let cancelledCalled = false;
+    let resolvePending:
+      | ((val: {
+          evaluations: AiEvaluationResult[];
+          report: {
+            providerId: string;
+            modelId: string;
+            evaluatedCount: number;
+            skippedCount: number;
+            burstsEvaluated: number;
+            autoAppliedCount: number;
+            errors: string[];
+            cancelled: boolean;
+            apiCalls: number;
+            inputTokens: number;
+            outputTokens: number;
+            totalTokens: number;
+            estimatedCostUsd: number;
+          };
+        }) => void)
+      | null = null;
+
+    const transport = new InMemoryTriageTransport({
+      photos,
+      burstGroups,
+      aiSettings: {
+        provider: "gemini",
+        model: "gemini-3.5-flash-lite",
+        apiKeyConfigured: true,
+        apiKeyPreview: "AIza••••9999",
+      },
+      aiUsage: {
+        totalRequests: 4,
+        totalPhotosEvaluated: 20,
+        totalMoodProposals: 1,
+        inputTokens: 25_000,
+        outputTokens: 4_000,
+        totalTokens: 29_000,
+        estimatedCostUsd: 0.0175,
+        lastUpdatedAtMs: Date.now(),
+      },
+      onCancelAiCulling: () => {
+        cancelledCalled = true;
+        resolvePending?.({
+          evaluations: [],
+          report: {
+            providerId: "gemini",
+            modelId: "gemini-3.5-flash-lite",
+            evaluatedCount: 6,
+            skippedCount: 0,
+            burstsEvaluated: 1,
+            autoAppliedCount: 0,
+            errors: [],
+            cancelled: true,
+            apiCalls: 1,
+            inputTokens: 6_000,
+            outputTokens: 1_000,
+            totalTokens: 7_000,
+            estimatedCostUsd: 0.0043,
+          },
+        });
+        return true;
+      },
+      onRunAiCulling: (req) => {
+        seenSkipFlags.push(req.skipAlreadyEvaluated);
+        if (seenSkipFlags.length === 1) {
+          return new Promise((resolve) => {
+            resolvePending = resolve;
+          });
+        }
+        return {
+          evaluations: [],
+          report: {
+            providerId: "gemini",
+            modelId: "gemini-3.5-flash-lite",
+            evaluatedCount: 1,
+            skippedCount: 0,
+            burstsEvaluated: 0,
+            autoAppliedCount: 0,
+            errors: [],
+            cancelled: false,
+            apiCalls: 1,
+            inputTokens: 1_000,
+            outputTokens: 200,
+            totalTokens: 1_200,
+            estimatedCostUsd: 0.0008,
+          },
+        };
+      },
+    });
+
+    render(<App transport={transport} />);
+    await screen.findByTestId("photo-card-b2");
+
+    // Toolbar Auto-Cull sends skipAlreadyEvaluated: true and displays live progress + Stop button
+    await user.click(screen.getByTestId("toolbar-ai-cull"));
+    const stopBtn = await screen.findByTestId("cancel-ai-culling-btn");
+    expect(seenSkipFlags[0]).toBe(true);
+
+    transport.emitAiCullingProgress({
+      stage: "running",
+      completed: 6,
+      total: 30,
+      evaluatedCount: 6,
+      skippedCount: 2,
+      burstsEvaluated: 1,
+      errorCount: 0,
+      apiCalls: 1,
+      inputTokens: 6_000,
+      outputTokens: 1_000,
+      totalTokens: 7_000,
+      estimatedCostUsd: 0.0043,
+      currentNote: null,
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("status-banner")).toHaveTextContent("6 / 30");
+    });
+    await user.click(stopBtn);
+
+    await waitFor(() => {
+      expect(cancelledCalled).toBe(true);
+      expect(screen.getByTestId("status-banner")).toHaveTextContent(
+        "Stopped auto-culling — saved 6 photos",
+      );
+    });
+
+    // Inspector manual Evaluate Photo sends skipAlreadyEvaluated: false
+    await user.click(screen.getByTestId("photo-card-b2"));
+    await user.click(screen.getByTestId("inspector-analyze-photo"));
+    await waitFor(() => {
+      expect(seenSkipFlags[1]).toBe(false);
+    });
+
+    // AI Settings modal displays persisted usage totals and Reset zeroes them
+    await user.click(screen.getByTestId("toolbar-ai-settings"));
+    const usageSection = await screen.findByTestId("ai-usage-section");
+    expect(usageSection).toHaveTextContent("6"); // 4 + 1 + 1 requests
+    expect(usageSection).toHaveTextContent("27 (+1 moods)");
+    expect(screen.getByTestId("ai-usage-cost")).toHaveTextContent("~$0.02");
+
+    await user.click(screen.getByTestId("reset-ai-usage-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("ai-usage-cost")).toHaveTextContent("$0.00");
+    });
+  });
 });

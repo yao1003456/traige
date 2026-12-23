@@ -11,11 +11,13 @@ use crate::catalog::schema::{configure_connection, run_migrations};
 use crate::edit_recipe::EditRecipe;
 use crate::error::TriageError;
 use crate::models::{
-    now_epoch_ms, AiEvaluationResult, AiMoodProposal, AiMoodResponse, AnalysisResult, BurstGroup,
-    CaptureFormat, CatalogSnapshot, ColorLabel, ExportXmpRequest, FilterQuery, GazeDirection,
-    HeadAngle, PairStatus, PhotoAsset, PhotoItem, PickFlag, PreviewStatus, SmileQuality,
-    SortDirection, SortField, UpdateCullingInput,
+    now_epoch_ms, AiEvaluationResult, AiMoodProposal, AiMoodResponse, AiTokenUsage,
+    AiUsageSummary, AnalysisResult, BurstGroup, CaptureFormat, CatalogSnapshot, ColorLabel,
+    ExportXmpRequest, FilterQuery, GazeDirection, HeadAngle, PairStatus, PhotoAsset, PhotoItem,
+    PickFlag, PreviewStatus, SmileQuality, SortDirection, SortField, UpdateCullingInput,
 };
+
+const SETTING_AI_USAGE_TOTALS: &str = "ai.usage_totals";
 
 const PHOTO_SELECT_COLUMNS: &str = "
     p.id, p.stem_key, p.file_name, p.primary_path, p.raw_path, p.raster_path,
@@ -452,6 +454,77 @@ impl CatalogRepository {
         Ok(())
     }
 
+    pub fn get_ai_usage(&self) -> Result<AiUsageSummary, TriageError> {
+        let conn = self.lock_conn()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![SETTING_AI_USAGE_TOTALS],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .and_then(|s| serde_json::from_str::<AiUsageSummary>(&s).ok())
+            .unwrap_or_default())
+    }
+
+    pub fn record_ai_usage(
+        &self,
+        requests_delta: u64,
+        photos_delta: u64,
+        moods_delta: u64,
+        usage_delta: AiTokenUsage,
+        cost_delta_usd: f64,
+    ) -> Result<AiUsageSummary, TriageError> {
+        let conn = self.lock_conn()?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![SETTING_AI_USAGE_TOTALS],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let mut current = raw
+            .and_then(|s| serde_json::from_str::<AiUsageSummary>(&s).ok())
+            .unwrap_or_default();
+
+        current.total_requests = current.total_requests.saturating_add(requests_delta);
+        current.total_photos_evaluated = current
+            .total_photos_evaluated
+            .saturating_add(photos_delta);
+        current.total_mood_proposals = current.total_mood_proposals.saturating_add(moods_delta);
+        current.input_tokens = current.input_tokens.saturating_add(usage_delta.input_tokens);
+        current.output_tokens = current
+            .output_tokens
+            .saturating_add(usage_delta.output_tokens);
+        current.total_tokens = current.total_tokens.saturating_add(usage_delta.total_tokens);
+        if cost_delta_usd.is_finite() && cost_delta_usd > 0.0 {
+            current.estimated_cost_usd += cost_delta_usd;
+        }
+        let now = now_epoch_ms();
+        current.last_updated_at_ms = Some(now);
+
+        let serialized = serde_json::to_string(&current)?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at_ms = excluded.updated_at_ms",
+            params![SETTING_AI_USAGE_TOTALS, serialized, now],
+        )?;
+        Ok(current)
+    }
+
+    pub fn reset_ai_usage(&self) -> Result<AiUsageSummary, TriageError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = ?1",
+            params![SETTING_AI_USAGE_TOTALS],
+        )?;
+        Ok(AiUsageSummary::default())
+    }
+
     pub fn query_catalog(&self, filter: Option<&FilterQuery>) -> Result<CatalogSnapshot, TriageError> {
         let conn = self.lock_conn()?;
         let effective = filter.cloned().unwrap_or_default();
@@ -755,6 +828,7 @@ impl CatalogRepository {
                     model_id,
                     moods,
                     generated_at_ms,
+                    usage: AiTokenUsage::default(),
                 }))
             }
             None => Ok(None),
@@ -1583,6 +1657,7 @@ mod tests {
                 },
             ],
             generated_at_ms: 1_750_000_010_000,
+            usage: AiTokenUsage::default(),
         };
 
         {

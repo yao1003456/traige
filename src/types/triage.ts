@@ -656,6 +656,39 @@ export interface RunAiCullingRequest {
   autoApplySuggestions?: boolean;
 }
 
+export interface AiTokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export interface AiUsageSummary {
+  totalRequests: number;
+  totalPhotosEvaluated: number;
+  totalMoodProposals: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  lastUpdatedAtMs: number | null;
+}
+
+export interface AiCullingProgressEvent {
+  stage: "running" | "rate_limited" | "cancelling" | "completed" | "cancelled" | string;
+  completed: number;
+  total: number;
+  evaluatedCount: number;
+  skippedCount: number;
+  burstsEvaluated: number;
+  errorCount: number;
+  apiCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  currentNote: string | null;
+}
+
 export interface RunAiCullingReport {
   providerId: string;
   modelId: string;
@@ -664,6 +697,12 @@ export interface RunAiCullingReport {
   burstsEvaluated: number;
   autoAppliedCount: number;
   errors: string[];
+  cancelled?: boolean;
+  apiCalls?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  estimatedCostUsd?: number;
 }
 
 export interface ApplyAiSuggestionsRequest {
