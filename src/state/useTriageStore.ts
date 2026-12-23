@@ -1,0 +1,1476 @@
+import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import type { TriageTransport } from "../api/triageClient";
+import {
+  createDefaultEditRecipe,
+  sanitizeEditRecipe,
+  type AiMoodResponse,
+  type AiSettingsView,
+  type ApplyAiSuggestionsRequest,
+  type BatchExportJpegRequest,
+  type BurstGroup,
+  type ColorLabel,
+  type EditRecipe,
+  type ExportLutRequest,
+  type ExportTiffRequest,
+  type ExportXmpReport,
+  type ExportXmpRequest,
+  type FilterQuery,
+  type ImportFolderReport,
+  type PhotoItem,
+  type PickFlag,
+  type ProposeMoodsRequest,
+  type RunAiCullingReport,
+  type RunAiCullingRequest,
+  type SyncLookRequest,
+  type UpdateAiSettingsInput,
+  type UpdateCullingInput,
+} from "../types/triage";
+
+export type ViewMode = "grid" | "compare" | "loupe" | "develop";
+export type CompareSide = "left" | "right";
+export type ZoomMode = "fit" | "100";
+
+export function isAiProviderConfigured(settings: AiSettingsView | null): boolean {
+  if (!settings) {
+    return false;
+  }
+  if (settings.provider === "ollama") {
+    return (
+      Boolean(settings.ollamaEndpoint?.trim()) &&
+      Boolean((settings.ollamaModel ?? settings.model)?.trim())
+    );
+  }
+  return Boolean(settings.apiKeyConfigured);
+}
+
+export interface PanOffset {
+  x: number;
+  y: number;
+}
+
+export interface TriageState {
+  photos: PhotoItem[];
+  burstGroups: BurstGroup[];
+  filter: FilterQuery;
+  expandedBurstIds: string[];
+  viewMode: ViewMode;
+  activePhotoId: string | null;
+  compareLeftId: string | null;
+  compareRightId: string | null;
+  activeCompareSide: CompareSide;
+  zoomMode: ZoomMode;
+  zoomScale: number;
+  pan: PanOffset;
+  busy: boolean;
+  statusMessage: string | null;
+  error: string | null;
+  lastImportReport: ImportFolderReport | null;
+  lastExportReport: ExportXmpReport | null;
+  aiSettings: AiSettingsView | null;
+  aiSettingsOpen: boolean;
+  lastAiReport: RunAiCullingReport | null;
+  copiedRecipe: EditRecipe | null;
+  moodsByPhotoId: Record<string, AiMoodResponse>;
+  proposingMoods: boolean;
+}
+
+export const DEFAULT_FILTER: FilterQuery = {
+  pickFlags: [],
+  minRating: 0,
+  colorLabels: [],
+  pairStatuses: [],
+  searchText: "",
+  onlyBurstRepresentatives: true,
+  excludeEyesClosed: false,
+  smileQualities: [],
+  headAngles: [],
+  gazeDirections: [],
+  onlyAiEvaluated: false,
+  onlyAiBestInBurst: false,
+  minAestheticScore: 0,
+  sortBy: "captureTime",
+  sortDir: "asc",
+};
+
+export function createInitialTriageState(
+  initialFilter?: Partial<FilterQuery>,
+): TriageState {
+  return {
+    photos: [],
+    burstGroups: [],
+    filter: {
+      ...DEFAULT_FILTER,
+      ...initialFilter,
+    },
+    expandedBurstIds: [],
+    viewMode: "grid",
+    activePhotoId: null,
+    compareLeftId: null,
+    compareRightId: null,
+    activeCompareSide: "left",
+    zoomMode: "fit",
+    zoomScale: 1.0,
+    pan: { x: 0, y: 0 },
+    busy: false,
+    statusMessage: null,
+    error: null,
+    lastImportReport: null,
+    lastExportReport: null,
+    aiSettings: null,
+    aiSettingsOpen: false,
+    lastAiReport: null,
+    copiedRecipe: null,
+    moodsByPhotoId: {},
+    proposingMoods: false,
+  };
+}
+
+export type TriageAction =
+  | { type: "SET_BUSY"; busy: boolean; statusMessage?: string | null }
+  | { type: "SET_ERROR"; error: string | null }
+  | { type: "SET_STATUS"; statusMessage: string | null }
+  | {
+      type: "CATALOG_LOADED";
+      photos: PhotoItem[];
+      burstGroups: BurstGroup[];
+    }
+  | { type: "SET_FILTER"; filter: FilterQuery }
+  | { type: "TOGGLE_BURST_EXPANDED"; groupId: string }
+  | { type: "SET_ACTIVE_PHOTO"; photoId: string | null }
+  | { type: "SET_VIEW_MODE"; viewMode: ViewMode }
+  | {
+      type: "ENTER_COMPARE";
+      leftId: string | null;
+      rightId: string | null;
+    }
+  | { type: "SET_COMPARE_SIDE"; side: CompareSide }
+  | { type: "SET_COMPARE_SLOT"; side: CompareSide; photoId: string }
+  | { type: "SET_ZOOM_MODE"; zoomMode: ZoomMode }
+  | { type: "SET_ZOOM_SCALE"; zoomScale: number }
+  | { type: "SET_PAN"; pan: PanOffset }
+  | {
+      type: "OPTIMISTIC_CULLING";
+      input: UpdateCullingInput;
+    }
+  | { type: "PHOTO_UPDATED"; item: PhotoItem }
+  | { type: "IMPORT_COMPLETED"; report: ImportFolderReport }
+  | { type: "EXPORT_COMPLETED"; report: ExportXmpReport; exportedIds: string[] }
+  | { type: "AI_SETTINGS_LOADED"; settings: AiSettingsView }
+  | { type: "SET_AI_SETTINGS_OPEN"; open: boolean }
+  | { type: "AI_CULLING_COMPLETED"; report: RunAiCullingReport }
+  | { type: "SET_COPIED_RECIPE"; recipe: EditRecipe | null }
+  | { type: "SET_PROPOSING_MOODS"; busy: boolean }
+  | { type: "MOODS_LOADED"; response: AiMoodResponse };
+
+function clampZoomScale(scale: number): number {
+  if (!Number.isFinite(scale)) {
+    return 1.0;
+  }
+  return Math.max(1.0, Math.min(4.0, Math.round(scale * 100) / 100));
+}
+
+export function computeVisiblePhotos(
+  photos: PhotoItem[],
+  filter: FilterQuery,
+  expandedBurstIds: string[],
+): PhotoItem[] {
+  if (!filter.onlyBurstRepresentatives) {
+    return photos;
+  }
+
+  const expandedSet = new Set(expandedBurstIds);
+  const byGroup = new Map<string, PhotoItem[]>();
+  for (const item of photos) {
+    const groupId = item.analysis?.burstGroupId;
+    if (groupId) {
+      const list = byGroup.get(groupId);
+      if (list) {
+        list.push(item);
+      } else {
+        byGroup.set(groupId, [item]);
+      }
+    }
+  }
+
+  const emittedIds = new Set<string>();
+  const result: PhotoItem[] = [];
+
+  for (const item of photos) {
+    if (emittedIds.has(item.asset.id)) {
+      continue;
+    }
+    const groupId = item.analysis?.burstGroupId;
+    if (!groupId) {
+      emittedIds.add(item.asset.id);
+      result.push(item);
+      continue;
+    }
+
+    const groupMembers = byGroup.get(groupId) ?? [item];
+    const rep =
+      groupMembers.find((m) => m.analysis?.isBurstRepresentative) ??
+      groupMembers[0];
+
+    if (expandedSet.has(groupId)) {
+      if (!emittedIds.has(rep.asset.id)) {
+        emittedIds.add(rep.asset.id);
+        result.push(rep);
+      }
+      for (const member of groupMembers) {
+        if (!emittedIds.has(member.asset.id)) {
+          emittedIds.add(member.asset.id);
+          result.push(member);
+        }
+      }
+    } else {
+      if (!emittedIds.has(rep.asset.id)) {
+        emittedIds.add(rep.asset.id);
+        result.push(rep);
+      }
+      for (const member of groupMembers) {
+        emittedIds.add(member.asset.id);
+      }
+    }
+  }
+
+  return result;
+}
+
+export function resolveComparePair(
+  photos: PhotoItem[],
+  visiblePhotos: PhotoItem[],
+  burstGroups: BurstGroup[],
+  activePhotoId: string | null,
+): { leftId: string | null; rightId: string | null } {
+  const pool = visiblePhotos.length > 0 ? visiblePhotos : photos;
+  if (pool.length === 0) {
+    return { leftId: null, rightId: null };
+  }
+
+  const activeItem =
+    photos.find((p) => p.asset.id === activePhotoId) ??
+    pool.find((p) => p.asset.id === activePhotoId) ??
+    pool[0];
+
+  const groupId = activeItem.analysis?.burstGroupId;
+  if (groupId) {
+    const group = burstGroups.find((g) => g.id === groupId);
+    const memberIds =
+      group && group.photoIds.length >= 2
+        ? group.photoIds.filter((id) => photos.some((p) => p.asset.id === id))
+        : photos
+            .filter((p) => p.analysis?.burstGroupId === groupId)
+            .map((p) => p.asset.id);
+
+    if (memberIds.length >= 2) {
+      const repId =
+        group && memberIds.includes(group.representativePhotoId)
+          ? group.representativePhotoId
+          : memberIds[0];
+      const rightId =
+        activeItem.asset.id !== repId
+          ? activeItem.asset.id
+          : (memberIds.find((id) => id !== repId) ?? memberIds[1] ?? null);
+      return { leftId: repId, rightId };
+    }
+  }
+
+  const idx = pool.findIndex((p) => p.asset.id === activeItem.asset.id);
+  const nextItem =
+    idx >= 0 && idx + 1 < pool.length
+      ? pool[idx + 1]
+      : idx > 0
+        ? pool[idx - 1]
+        : null;
+
+  return {
+    leftId: activeItem.asset.id,
+    rightId: nextItem ? nextItem.asset.id : null,
+  };
+}
+
+export function triageReducer(
+  state: TriageState,
+  action: TriageAction,
+): TriageState {
+  switch (action.type) {
+    case "SET_BUSY":
+      return {
+        ...state,
+        busy: action.busy,
+        statusMessage:
+          action.statusMessage !== undefined
+            ? action.statusMessage
+            : state.statusMessage,
+        error: action.busy ? null : state.error,
+      };
+    case "SET_ERROR":
+      return {
+        ...state,
+        busy: false,
+        error: action.error,
+      };
+    case "SET_STATUS":
+      return {
+        ...state,
+        statusMessage: action.statusMessage,
+      };
+    case "CATALOG_LOADED": {
+      const nextVisible = computeVisiblePhotos(
+        action.photos,
+        state.filter,
+        state.expandedBurstIds,
+      );
+      const activeStillExists =
+        state.activePhotoId !== null &&
+        action.photos.some((p) => p.asset.id === state.activePhotoId);
+      const nextActiveId = activeStillExists
+        ? state.activePhotoId
+        : (nextVisible[0]?.asset.id ?? action.photos[0]?.asset.id ?? null);
+
+      const leftExists =
+        state.compareLeftId !== null &&
+        action.photos.some((p) => p.asset.id === state.compareLeftId);
+      const rightExists =
+        state.compareRightId !== null &&
+        action.photos.some((p) => p.asset.id === state.compareRightId);
+
+      const nextMoods = { ...state.moodsByPhotoId };
+      for (const item of action.photos) {
+        if (item.moodProposals && item.moodProposals.length > 0 && !nextMoods[item.asset.id]) {
+          nextMoods[item.asset.id] = {
+            photoId: item.asset.id,
+            providerId: state.aiSettings?.provider ?? "gemini",
+            modelId: state.aiSettings?.model ?? "gemini-3.5-flash-lite",
+            moods: item.moodProposals,
+            generatedAtMs: Date.now(),
+          };
+        }
+      }
+
+      return {
+        ...state,
+        photos: action.photos,
+        burstGroups: action.burstGroups,
+        activePhotoId: nextActiveId,
+        compareLeftId: leftExists ? state.compareLeftId : null,
+        compareRightId: rightExists ? state.compareRightId : null,
+        moodsByPhotoId: nextMoods,
+        busy: false,
+        error: null,
+      };
+    }
+    case "SET_FILTER":
+      return {
+        ...state,
+        filter: action.filter,
+      };
+    case "TOGGLE_BURST_EXPANDED": {
+      const exists = state.expandedBurstIds.includes(action.groupId);
+      const expandedBurstIds = exists
+        ? state.expandedBurstIds.filter((id) => id !== action.groupId)
+        : [...state.expandedBurstIds, action.groupId];
+      return {
+        ...state,
+        expandedBurstIds,
+      };
+    }
+    case "SET_ACTIVE_PHOTO":
+      return {
+        ...state,
+        activePhotoId: action.photoId,
+      };
+    case "SET_VIEW_MODE":
+      return {
+        ...state,
+        viewMode: action.viewMode,
+        zoomMode: action.viewMode === "grid" ? "fit" : state.zoomMode,
+        pan: action.viewMode === "grid" ? { x: 0, y: 0 } : state.pan,
+      };
+    case "ENTER_COMPARE":
+      return {
+        ...state,
+        viewMode: "compare",
+        compareLeftId: action.leftId,
+        compareRightId: action.rightId,
+        activeCompareSide: "left",
+        zoomMode: "fit",
+        pan: { x: 0, y: 0 },
+      };
+    case "SET_COMPARE_SIDE":
+      return {
+        ...state,
+        activeCompareSide: action.side,
+        activePhotoId:
+          action.side === "left"
+            ? (state.compareLeftId ?? state.activePhotoId)
+            : (state.compareRightId ?? state.activePhotoId),
+      };
+    case "SET_COMPARE_SLOT":
+      return {
+        ...state,
+        compareLeftId:
+          action.side === "left" ? action.photoId : state.compareLeftId,
+        compareRightId:
+          action.side === "right" ? action.photoId : state.compareRightId,
+        activePhotoId: action.photoId,
+      };
+    case "SET_ZOOM_MODE":
+      return {
+        ...state,
+        zoomMode: action.zoomMode,
+        pan: action.zoomMode === "fit" ? { x: 0, y: 0 } : state.pan,
+      };
+    case "SET_ZOOM_SCALE":
+      return {
+        ...state,
+        zoomMode: state.zoomMode === "fit" ? "100" : state.zoomMode,
+        zoomScale: clampZoomScale(action.zoomScale),
+      };
+    case "SET_PAN":
+      return {
+        ...state,
+        pan: action.pan,
+      };
+    case "OPTIMISTIC_CULLING": {
+      const { photoId, pickFlag, rating, colorLabel } = action.input;
+      return {
+        ...state,
+        photos: state.photos.map((item) => {
+          if (item.asset.id !== photoId) {
+            return item;
+          }
+          const clampedRating =
+            typeof rating === "number"
+              ? Math.max(0, Math.min(5, Math.round(rating)))
+              : item.asset.rating;
+          return {
+            ...item,
+            asset: {
+              ...item.asset,
+              pickFlag: pickFlag ?? item.asset.pickFlag,
+              rating: clampedRating,
+              colorLabel: colorLabel ?? item.asset.colorLabel,
+            },
+          };
+        }),
+      };
+    }
+    case "PHOTO_UPDATED":
+      return {
+        ...state,
+        photos: state.photos.map((item) =>
+          item.asset.id === action.item.asset.id ? action.item : item,
+        ),
+      };
+    case "IMPORT_COMPLETED":
+      return {
+        ...state,
+        lastImportReport: action.report,
+        statusMessage: `Imported ${action.report.importedPhotos} photos (${action.report.burstGroupCount} bursts)`,
+      };
+    case "EXPORT_COMPLETED": {
+      const idSet = new Set(action.exportedIds);
+      const now = Date.now();
+      return {
+        ...state,
+        busy: false,
+        lastExportReport: action.report,
+        photos:
+          action.exportedIds.length === 0
+            ? state.photos
+            : state.photos.map((item) =>
+                idSet.has(item.asset.id)
+                  ? {
+                      ...item,
+                      asset: { ...item.asset, xmpSyncedAtMs: now },
+                    }
+                  : item,
+              ),
+        statusMessage:
+          action.report.embeddedCount && action.report.embeddedCount > 0
+            ? `Exported ${action.report.exportedCount} XMP (${action.report.embeddedCount} embedded, ${action.report.sidecarCount ?? 0} sidecar)`
+            : `Exported ${action.report.exportedCount} XMP sidecars`,
+      };
+    }
+    case "AI_SETTINGS_LOADED":
+      return {
+        ...state,
+        aiSettings: action.settings,
+      };
+    case "SET_AI_SETTINGS_OPEN":
+      return {
+        ...state,
+        aiSettingsOpen: action.open,
+      };
+    case "AI_CULLING_COMPLETED": {
+      const r = action.report;
+      const errSuffix =
+        r.errors.length > 0
+          ? `, ${r.errors.length} ${r.errors.length === 1 ? "error" : "errors"}`
+          : "";
+      const appliedSuffix =
+        r.autoAppliedCount > 0 ? `, ${r.autoAppliedCount} applied` : "";
+      const photoWord = r.evaluatedCount === 1 ? "photo" : "photos";
+      const burstWord = r.burstsEvaluated === 1 ? "burst" : "bursts";
+      return {
+        ...state,
+        busy: false,
+        lastAiReport: r,
+        statusMessage: `Reviewed ${r.evaluatedCount} ${photoWord} (${r.burstsEvaluated} ${burstWord}) with ${r.modelId}${appliedSuffix}${errSuffix}`,
+        error: r.errors.length > 0 && r.evaluatedCount === 0 ? r.errors[0] : null,
+      };
+    }
+    case "SET_COPIED_RECIPE":
+      return {
+        ...state,
+        copiedRecipe: action.recipe,
+        statusMessage: action.recipe ? "Copied look recipe to clipboard" : state.statusMessage,
+      };
+    case "SET_PROPOSING_MOODS":
+      return {
+        ...state,
+        proposingMoods: action.busy,
+      };
+    case "MOODS_LOADED":
+      return {
+        ...state,
+        proposingMoods: false,
+        moodsByPhotoId: {
+          ...state.moodsByPhotoId,
+          [action.response.photoId]: action.response,
+        },
+        photos: state.photos.map((item) =>
+          item.asset.id === action.response.photoId
+            ? { ...item, moodProposals: action.response.moods }
+            : item,
+        ),
+        statusMessage: `Proposed ${action.response.moods.length} mood looks via ${action.response.modelId}`,
+      };
+    default:
+      return state;
+  }
+}
+
+export interface UseTriageStoreOptions {
+  transport: TriageTransport;
+  initialFilter?: Partial<FilterQuery>;
+  autoLoad?: boolean;
+  gridColumns?: number;
+}
+
+export function useTriageStore({
+  transport,
+  initialFilter,
+  autoLoad = true,
+  gridColumns = 4,
+}: UseTriageStoreOptions) {
+  const [state, dispatch] = useReducer(
+    triageReducer,
+    initialFilter,
+    createInitialTriageState,
+  );
+
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const gridColumnsRef = useRef(gridColumns);
+  gridColumnsRef.current = gridColumns;
+
+  const visiblePhotos = useMemo(
+    () =>
+      computeVisiblePhotos(
+        state.photos,
+        state.filter,
+        state.expandedBurstIds,
+      ),
+    [state.photos, state.filter, state.expandedBurstIds],
+  );
+
+  const visiblePhotosRef = useRef(visiblePhotos);
+  visiblePhotosRef.current = visiblePhotos;
+
+  const loadCatalog = useCallback(
+    async (overrideFilter?: FilterQuery) => {
+      const activeFilter = overrideFilter ?? stateRef.current.filter;
+      dispatch({ type: "SET_BUSY", busy: true });
+      try {
+        // Fetch all matching items so collapsible bursts and compare strips retain burst members.
+        const snapshot = await transport.getCatalog({
+          ...activeFilter,
+          onlyBurstRepresentatives: false,
+        });
+        dispatch({
+          type: "CATALOG_LOADED",
+          photos: snapshot.photos,
+          burstGroups: snapshot.burstGroups,
+        });
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [transport],
+  );
+
+  const loadAiSettings = useCallback(async () => {
+    try {
+      const settings = await transport.getAiSettings();
+      dispatch({ type: "AI_SETTINGS_LOADED", settings });
+      return settings;
+    } catch {
+      return null;
+    }
+  }, [transport]);
+
+  useEffect(() => {
+    if (autoLoad) {
+      void loadCatalog();
+      void loadAiSettings();
+    }
+  }, [autoLoad, loadAiSettings, loadCatalog]);
+
+  const setFilter = useCallback(
+    async (patch: Partial<FilterQuery>) => {
+      const nextFilter: FilterQuery = {
+        ...stateRef.current.filter,
+        ...patch,
+      };
+      dispatch({ type: "SET_FILTER", filter: nextFilter });
+      // When only collapse/expand changes, client-side visiblePhotos updates immediately without refetch.
+      const nonCollapseKeys = Object.keys(patch).filter(
+        (key) => key !== "onlyBurstRepresentatives",
+      );
+      if (nonCollapseKeys.length > 0) {
+        await loadCatalog(nextFilter);
+      }
+    },
+    [loadCatalog],
+  );
+
+  const importFolder = useCallback(
+    async (folderPath: string, recursive = true) => {
+      const trimmed = folderPath.trim();
+      if (!trimmed) {
+        dispatch({ type: "SET_ERROR", error: "Please select or enter a folder path." });
+        return null;
+      }
+      dispatch({
+        type: "SET_BUSY",
+        busy: true,
+        statusMessage: `Importing ${trimmed}...`,
+      });
+      try {
+        const report = await transport.importFolder({
+          folderPath: trimmed,
+          recursive,
+          runAnalysis: true,
+        });
+        dispatch({ type: "IMPORT_COMPLETED", report });
+        await loadCatalog(stateRef.current.filter);
+        return report;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [loadCatalog, transport],
+  );
+
+  const pickAndImportFolder = useCallback(async () => {
+    try {
+      const picked = await transport.pickFolderDialog();
+      if (!picked) {
+        return null;
+      }
+      return await importFolder(picked, true);
+    } catch (err) {
+      dispatch({
+        type: "SET_ERROR",
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  }, [importFolder, transport]);
+
+  const updateCulling = useCallback(
+    async (input: UpdateCullingInput) => {
+      dispatch({ type: "OPTIMISTIC_CULLING", input });
+      try {
+        const updated = await transport.updateCulling(input);
+        dispatch({ type: "PHOTO_UPDATED", item: updated });
+        return updated;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [transport],
+  );
+
+  const exportXmp = useCallback(
+    async (request: ExportXmpRequest = {}) => {
+      dispatch({
+        type: "SET_BUSY",
+        busy: true,
+        statusMessage: "Exporting XMP sidecars...",
+      });
+      try {
+        const idFilter =
+          request.photoIds && request.photoIds.length > 0
+            ? new Set(request.photoIds)
+            : null;
+        const onlyRatedOrFlagged = request.onlyRatedOrFlagged ?? false;
+        const candidates = stateRef.current.photos.filter((p) => {
+          if (idFilter && !idFilter.has(p.asset.id)) {
+            return false;
+          }
+          if (!onlyRatedOrFlagged) {
+            return true;
+          }
+          return (
+            p.asset.rating > 0 ||
+            p.asset.pickFlag !== "unflagged" ||
+            p.asset.colorLabel !== "none" ||
+            p.editRecipe != null
+          );
+        });
+
+        const report = await transport.exportXmp(request);
+
+        const toNormalizedPath = (path: string) =>
+          path.replace(/\\/g, "/").toLowerCase();
+        const toNormalizedSidecar = (path: string) =>
+          toNormalizedPath(path).replace(/\.[^/.]+$/, ".xmp");
+
+        let exportedIds: string[] = [];
+        if (report.exportedCount > 0) {
+          if (report.writtenPaths.length > 0) {
+            const writtenSet = new Set(
+              report.writtenPaths.map((w) => toNormalizedPath(w)),
+            );
+            exportedIds = candidates
+              .filter(
+                (p) =>
+                  writtenSet.has(toNormalizedSidecar(p.asset.primaryPath)) ||
+                  writtenSet.has(toNormalizedPath(p.asset.primaryPath)),
+              )
+              .map((p) => p.asset.id);
+          } else if (report.errors.length === 0) {
+            exportedIds = candidates.map((p) => p.asset.id);
+          }
+        }
+
+        dispatch({ type: "EXPORT_COMPLETED", report, exportedIds });
+        return report;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [transport],
+  );
+
+  const openAiSettings = useCallback(() => {
+    dispatch({ type: "SET_AI_SETTINGS_OPEN", open: true });
+  }, []);
+
+  const closeAiSettings = useCallback(() => {
+    dispatch({ type: "SET_AI_SETTINGS_OPEN", open: false });
+  }, []);
+
+  const saveAiSettings = useCallback(
+    async (input: UpdateAiSettingsInput) => {
+      dispatch({ type: "SET_BUSY", busy: true, statusMessage: "Saving AI settings..." });
+      try {
+        const settings = await transport.saveAiSettings(input);
+        dispatch({ type: "AI_SETTINGS_LOADED", settings });
+        dispatch({
+          type: "SET_BUSY",
+          busy: false,
+          statusMessage: isAiProviderConfigured(settings)
+            ? `AI configured (${settings.provider} · ${settings.model})`
+            : "AI settings saved (no API key configured)",
+        });
+        return settings;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [transport],
+  );
+
+  const runAiCulling = useCallback(
+    async (request: RunAiCullingRequest = {}) => {
+      dispatch({
+        type: "SET_BUSY",
+        busy: true,
+        statusMessage: request.intentPrompt
+          ? `Reviewing photos ("${request.intentPrompt}")…`
+          : "Reviewing photos…",
+      });
+      try {
+        const report = await transport.runAiCulling(request);
+        dispatch({ type: "AI_CULLING_COMPLETED", report });
+        await loadCatalog(stateRef.current.filter);
+        return report;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [loadCatalog, transport],
+  );
+
+  const applyAiSuggestions = useCallback(
+    async (request: ApplyAiSuggestionsRequest = {}) => {
+      dispatch({
+        type: "SET_BUSY",
+        busy: true,
+        statusMessage: "Applying suggestions…",
+      });
+      try {
+        const report = await transport.applyAiSuggestions({
+          overwriteExisting: false,
+          rejectBlinks: true,
+          ...request,
+        });
+        const photoWord = report.updatedCount === 1 ? "photo" : "photos";
+        dispatch({
+          type: "SET_BUSY",
+          busy: false,
+          statusMessage: `Applied suggestions to ${report.updatedCount} ${photoWord} (${report.skippedCount} skipped)`,
+        });
+        await loadCatalog(stateRef.current.filter);
+        return report;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [loadCatalog, transport],
+  );
+
+  const saveEditRecipe = useCallback(
+    async (photoId: string, recipe: EditRecipe) => {
+      const sanitized = sanitizeEditRecipe(recipe);
+      try {
+        const updated = await transport.saveEditRecipe({
+          photoId,
+          recipe: sanitized,
+        });
+        dispatch({ type: "PHOTO_UPDATED", item: updated });
+        dispatch({
+          type: "SET_STATUS",
+          statusMessage: `Saved edit recipe for ${updated.asset.fileName}`,
+        });
+        return updated;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [transport],
+  );
+
+  const resetEditRecipe = useCallback(
+    async (photoId: string) => {
+      try {
+        const updated = await transport.resetEditRecipe(photoId);
+        dispatch({ type: "PHOTO_UPDATED", item: updated });
+        dispatch({
+          type: "SET_STATUS",
+          statusMessage: `Reset edits for ${updated.asset.fileName}`,
+        });
+        return updated;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [transport],
+  );
+
+  const proposeMoods = useCallback(
+    async (request: ProposeMoodsRequest) => {
+      dispatch({ type: "SET_PROPOSING_MOODS", busy: true });
+      dispatch({
+        type: "SET_STATUS",
+        statusMessage: "Generating look proposals…",
+      });
+      try {
+        const response = await transport.proposeMoods(request);
+        dispatch({ type: "MOODS_LOADED", response });
+        return response;
+      } catch (err) {
+        dispatch({ type: "SET_PROPOSING_MOODS", busy: false });
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [transport],
+  );
+
+  const copyRecipe = useCallback((recipe: EditRecipe) => {
+    dispatch({
+      type: "SET_COPIED_RECIPE",
+      recipe: sanitizeEditRecipe(recipe),
+    });
+  }, []);
+
+  const pasteRecipe = useCallback(
+    async (photoId: string) => {
+      const copied = stateRef.current.copiedRecipe;
+      if (!copied) {
+        return null;
+      }
+      const existingCrop =
+        stateRef.current.photos.find((p) => p.asset.id === photoId)?.editRecipe
+          ?.crop ?? createDefaultEditRecipe().crop;
+      return saveEditRecipe(photoId, {
+        ...copied,
+        crop: existingCrop,
+      });
+    },
+    [saveEditRecipe],
+  );
+
+  const syncLook = useCallback(
+    async (request: SyncLookRequest) => {
+      dispatch({
+        type: "SET_BUSY",
+        busy: true,
+        statusMessage: "Syncing look across selected photos...",
+      });
+      try {
+        const report = await transport.syncLook(request);
+        await loadCatalog(stateRef.current.filter);
+        dispatch({
+          type: "SET_BUSY",
+          busy: false,
+          statusMessage: `Synced look to ${report.updatedCount} photo(s) (${report.skippedCount} skipped)`,
+        });
+        return report;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [loadCatalog, transport],
+  );
+
+  const exportCubeLut = useCallback(
+    async (request: ExportLutRequest) => {
+      dispatch({
+        type: "SET_BUSY",
+        busy: true,
+        statusMessage: "Baking 33x33x33 .cube 3D LUT...",
+      });
+      try {
+        const report = await transport.exportCubeLut(request);
+        dispatch({
+          type: "SET_BUSY",
+          busy: false,
+          statusMessage: `Exported .cube LUT (${report.gridSize}³): ${report.outputPath}`,
+        });
+        return report;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [transport],
+  );
+
+  const exportTiff16 = useCallback(
+    async (request: ExportTiffRequest) => {
+      dispatch({
+        type: "SET_BUSY",
+        busy: true,
+        statusMessage: "Exporting 16-bit base-corrected TIFF...",
+      });
+      try {
+        const report = await transport.exportTiff16(request);
+        dispatch({
+          type: "SET_BUSY",
+          busy: false,
+          statusMessage: `Exported ${report.exportedCount} 16-bit TIFF file(s)`,
+        });
+        return report;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [transport],
+  );
+
+  const batchExportJpeg = useCallback(
+    async (request: BatchExportJpegRequest) => {
+      dispatch({
+        type: "SET_BUSY",
+        busy: true,
+        statusMessage: `Batch exporting JPEGs to ${request.outputDir}...`,
+      });
+      try {
+        const report = await transport.batchExportJpeg(request);
+        dispatch({
+          type: "SET_BUSY",
+          busy: false,
+          statusMessage: `Exported ${report.exportedCount} JPEG(s) to ${request.outputDir}`,
+        });
+        return report;
+      } catch (err) {
+        dispatch({
+          type: "SET_ERROR",
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    },
+    [transport],
+  );
+
+  const getShortcutTargetPhoto = useCallback((): PhotoItem | null => {
+    const curr = stateRef.current;
+    if (curr.viewMode === "compare") {
+      const compareTargetId =
+        curr.activeCompareSide === "left"
+          ? curr.compareLeftId
+          : curr.compareRightId;
+      if (!compareTargetId) {
+        return null;
+      }
+      return curr.photos.find((p) => p.asset.id === compareTargetId) ?? null;
+    }
+
+    const targetId = curr.activePhotoId;
+    if (!targetId) {
+      return visiblePhotosRef.current[0] ?? curr.photos[0] ?? null;
+    }
+    return curr.photos.find((p) => p.asset.id === targetId) ?? null;
+  }, []);
+
+  const togglePick = useCallback(
+    async (photoId?: string) => {
+      const curr = stateRef.current;
+      const target = photoId
+        ? curr.photos.find((p) => p.asset.id === photoId) ?? null
+        : getShortcutTargetPhoto();
+      if (!target) {
+        return null;
+      }
+      const nextFlag: PickFlag =
+        target.asset.pickFlag === "pick" ? "unflagged" : "pick";
+      return updateCulling({ photoId: target.asset.id, pickFlag: nextFlag });
+    },
+    [getShortcutTargetPhoto, updateCulling],
+  );
+
+  const toggleReject = useCallback(
+    async (photoId?: string) => {
+      const curr = stateRef.current;
+      const target = photoId
+        ? curr.photos.find((p) => p.asset.id === photoId) ?? null
+        : getShortcutTargetPhoto();
+      if (!target) {
+        return null;
+      }
+      const nextFlag: PickFlag =
+        target.asset.pickFlag === "reject" ? "unflagged" : "reject";
+      return updateCulling({ photoId: target.asset.id, pickFlag: nextFlag });
+    },
+    [getShortcutTargetPhoto, updateCulling],
+  );
+
+  const setRating = useCallback(
+    async (rating: number, photoId?: string) => {
+      const curr = stateRef.current;
+      const target = photoId
+        ? curr.photos.find((p) => p.asset.id === photoId) ?? null
+        : getShortcutTargetPhoto();
+      if (!target) {
+        return null;
+      }
+      return updateCulling({ photoId: target.asset.id, rating });
+    },
+    [getShortcutTargetPhoto, updateCulling],
+  );
+
+  const setColorLabel = useCallback(
+    async (colorLabel: ColorLabel, photoId?: string) => {
+      const curr = stateRef.current;
+      const target = photoId
+        ? curr.photos.find((p) => p.asset.id === photoId) ?? null
+        : getShortcutTargetPhoto();
+      if (!target) {
+        return null;
+      }
+      return updateCulling({ photoId: target.asset.id, colorLabel });
+    },
+    [getShortcutTargetPhoto, updateCulling],
+  );
+
+  const toggleBurstExpanded = useCallback((groupId: string) => {
+    dispatch({ type: "TOGGLE_BURST_EXPANDED", groupId });
+  }, []);
+
+  const setActivePhotoId = useCallback((photoId: string | null) => {
+    dispatch({ type: "SET_ACTIVE_PHOTO", photoId });
+  }, []);
+
+  const setViewMode = useCallback((viewMode: ViewMode) => {
+    if (viewMode === "compare") {
+      const curr = stateRef.current;
+      const pair = resolveComparePair(
+        curr.photos,
+        visiblePhotosRef.current,
+        curr.burstGroups,
+        curr.activePhotoId,
+      );
+      dispatch({
+        type: "ENTER_COMPARE",
+        leftId: pair.leftId,
+        rightId: pair.rightId,
+      });
+      return;
+    }
+    dispatch({ type: "SET_VIEW_MODE", viewMode });
+  }, []);
+
+  const toggleCompareMode = useCallback(() => {
+    const curr = stateRef.current;
+    if (curr.viewMode === "compare") {
+      dispatch({ type: "SET_VIEW_MODE", viewMode: "grid" });
+      return;
+    }
+    const pair = resolveComparePair(
+      curr.photos,
+      visiblePhotosRef.current,
+      curr.burstGroups,
+      curr.activePhotoId,
+    );
+    if (!pair.leftId) {
+      return;
+    }
+    dispatch({
+      type: "ENTER_COMPARE",
+      leftId: pair.leftId,
+      rightId: pair.rightId,
+    });
+  }, []);
+
+  const toggleZoom = useCallback(() => {
+    const curr = stateRef.current;
+    if (curr.viewMode === "grid") {
+      if (!curr.activePhotoId && visiblePhotosRef.current.length > 0) {
+        dispatch({
+          type: "SET_ACTIVE_PHOTO",
+          photoId: visiblePhotosRef.current[0].asset.id,
+        });
+      }
+      dispatch({ type: "SET_VIEW_MODE", viewMode: "loupe" });
+      dispatch({ type: "SET_ZOOM_MODE", zoomMode: "100" });
+      dispatch({ type: "SET_PAN", pan: { x: 0, y: 0 } });
+      return;
+    }
+    const nextMode = curr.zoomMode === "100" ? "fit" : "100";
+    dispatch({ type: "SET_ZOOM_MODE", zoomMode: nextMode });
+  }, []);
+
+  const setActiveCompareSide = useCallback((side: CompareSide) => {
+    dispatch({ type: "SET_COMPARE_SIDE", side });
+  }, []);
+
+  const setCompareSlot = useCallback((side: CompareSide, photoId: string) => {
+    dispatch({ type: "SET_COMPARE_SLOT", side, photoId });
+  }, []);
+
+  const setZoomMode = useCallback((zoomMode: ZoomMode) => {
+    dispatch({ type: "SET_ZOOM_MODE", zoomMode });
+  }, []);
+
+  const setZoomScale = useCallback((zoomScale: number) => {
+    dispatch({ type: "SET_ZOOM_SCALE", zoomScale });
+  }, []);
+
+  const setPan = useCallback((pan: PanOffset) => {
+    dispatch({ type: "SET_PAN", pan });
+  }, []);
+
+  const setGridColumns = useCallback((cols: number) => {
+    gridColumnsRef.current = Math.max(1, cols);
+  }, []);
+
+  const moveSelection = useCallback(
+    (direction: "left" | "right" | "up" | "down") => {
+      const curr = stateRef.current;
+      const list = visiblePhotosRef.current;
+      if (list.length === 0) {
+        return;
+      }
+
+      if (curr.viewMode === "compare") {
+        const focusedId =
+          curr.activeCompareSide === "left"
+            ? curr.compareLeftId
+            : curr.compareRightId;
+        const activeGroupId = curr.photos.find(
+          (p) => p.asset.id === focusedId,
+        )?.analysis?.burstGroupId;
+        const pool = activeGroupId
+          ? curr.photos.filter(
+              (p) => p.analysis?.burstGroupId === activeGroupId,
+            )
+          : list;
+        if (pool.length === 0) {
+          return;
+        }
+        const idx = pool.findIndex((p) => p.asset.id === focusedId);
+        const step = direction === "left" || direction === "up" ? -1 : 1;
+        const nextIdx =
+          idx === -1
+            ? 0
+            : Math.max(0, Math.min(pool.length - 1, idx + step));
+        dispatch({
+          type: "SET_COMPARE_SLOT",
+          side: curr.activeCompareSide,
+          photoId: pool[nextIdx].asset.id,
+        });
+        return;
+      }
+
+      const idx = list.findIndex((p) => p.asset.id === curr.activePhotoId);
+      if (idx === -1) {
+        dispatch({ type: "SET_ACTIVE_PHOTO", photoId: list[0].asset.id });
+        return;
+      }
+
+      const cols = Math.max(1, gridColumnsRef.current);
+      let delta = 0;
+      if (direction === "left") {
+        delta = -1;
+      } else if (direction === "right") {
+        delta = 1;
+      } else if (direction === "up") {
+        delta = curr.viewMode === "grid" ? -cols : -1;
+      } else if (direction === "down") {
+        delta = curr.viewMode === "grid" ? cols : 1;
+      }
+
+      const nextIdx = Math.max(0, Math.min(list.length - 1, idx + delta));
+      dispatch({ type: "SET_ACTIVE_PHOTO", photoId: list[nextIdx].asset.id });
+    },
+    [],
+  );
+
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const tagName = target?.tagName?.toUpperCase();
+      const isTextTarget =
+        tagName === "INPUT" ||
+        tagName === "TEXTAREA" ||
+        tagName === "SELECT" ||
+        Boolean(target?.isContentEditable);
+
+      if (e.key === "Escape") {
+        if (stateRef.current.aiSettingsOpen) {
+          e.preventDefault();
+          dispatch({ type: "SET_AI_SETTINGS_OPEN", open: false });
+          return;
+        }
+        if (stateRef.current.viewMode !== "grid") {
+          e.preventDefault();
+          dispatch({ type: "SET_VIEW_MODE", viewMode: "grid" });
+        }
+        return;
+      }
+
+      if (stateRef.current.aiSettingsOpen || isTextTarget) {
+        return;
+      }
+
+      if (e.key === " " || e.code === "Space") {
+        e.preventDefault();
+        toggleZoom();
+        return;
+      }
+
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        moveSelection("left");
+        return;
+      }
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        moveSelection("right");
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        moveSelection("up");
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        moveSelection("down");
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      if (lower === "p") {
+        e.preventDefault();
+        void togglePick();
+        return;
+      }
+      if (lower === "x") {
+        e.preventDefault();
+        void toggleReject();
+        return;
+      }
+      if (lower === "c") {
+        e.preventDefault();
+        toggleCompareMode();
+        return;
+      }
+      if (lower === "d") {
+        const curr = stateRef.current;
+        const fallbackId =
+          curr.activePhotoId ??
+          visiblePhotosRef.current[0]?.asset.id ??
+          curr.photos[0]?.asset.id ??
+          null;
+        if (fallbackId) {
+          e.preventDefault();
+          if (!curr.activePhotoId) {
+            dispatch({ type: "SET_ACTIVE_PHOTO", photoId: fallbackId });
+          }
+          dispatch({ type: "SET_VIEW_MODE", viewMode: "develop" });
+        }
+        return;
+      }
+      if (/^[0-5]$/.test(e.key)) {
+        e.preventDefault();
+        void setRating(Number(e.key));
+      }
+    },
+    [
+      moveSelection,
+      setRating,
+      toggleCompareMode,
+      togglePick,
+      toggleReject,
+      toggleZoom,
+    ],
+  );
+
+  const activePhoto = useMemo(
+    () =>
+      state.photos.find((p) => p.asset.id === state.activePhotoId) ?? null,
+    [state.photos, state.activePhotoId],
+  );
+
+  const compareLeftPhoto = useMemo(
+    () =>
+      state.photos.find((p) => p.asset.id === state.compareLeftId) ?? null,
+    [state.photos, state.compareLeftId],
+  );
+
+  const compareRightPhoto = useMemo(
+    () =>
+      state.photos.find((p) => p.asset.id === state.compareRightId) ?? null,
+    [state.photos, state.compareRightId],
+  );
+
+  return {
+    state,
+    visiblePhotos,
+    activePhoto,
+    compareLeftPhoto,
+    compareRightPhoto,
+    loadCatalog,
+    setFilter,
+    importFolder,
+    pickAndImportFolder,
+    updateCulling,
+    exportXmp,
+    loadAiSettings,
+    openAiSettings,
+    closeAiSettings,
+    saveAiSettings,
+    runAiCulling,
+    applyAiSuggestions,
+    saveEditRecipe,
+    resetEditRecipe,
+    proposeMoods,
+    copyRecipe,
+    pasteRecipe,
+    syncLook,
+    exportCubeLut,
+    exportTiff16,
+    batchExportJpeg,
+    togglePick,
+    toggleReject,
+    setRating,
+    setColorLabel,
+    toggleBurstExpanded,
+    setActivePhotoId,
+    setViewMode,
+    toggleCompareMode,
+    toggleZoom,
+    setActiveCompareSide,
+    setCompareSlot,
+    setZoomMode,
+    setZoomScale,
+    setPan,
+    setGridColumns,
+    moveSelection,
+    handleKeyDown,
+  };
+}
+
+export type TriageStore = ReturnType<typeof useTriageStore>;
