@@ -5,7 +5,9 @@ use image::imageops::{flip_horizontal, flip_vertical, rotate180, rotate270, rota
 use image::{DynamicImage, ImageFormat, RgbImage};
 
 use crate::ingest::heic::{HeicDecodeError, HeicDecoder};
-use crate::ingest::tiff_exif::extract_embedded_jpeg_from_file;
+use crate::ingest::tiff_exif::{
+    extract_embedded_jpeg_from_file, read_embedded_jpeg_range, EmbeddedJpegRange,
+};
 use crate::models::{CaptureFormat, PhotoAsset};
 
 #[derive(Debug, thiserror::Error)]
@@ -58,9 +60,26 @@ pub fn extract_source_rgb(
     asset: &PhotoAsset,
     heic_decoder: &dyn HeicDecoder,
 ) -> Result<RgbImage, PreviewExtractError> {
+    extract_source_rgb_with_hint(asset, heic_decoder, None)
+}
+
+/// Fast path that uses a pre-scanned `EmbeddedJpegRange` to seek straight to the
+/// embedded JPEG bytes inside `.ARW`/`.DNG` without re-parsing TIFF headers.
+pub fn extract_source_rgb_with_hint(
+    asset: &PhotoAsset,
+    heic_decoder: &dyn HeicDecoder,
+    embedded_jpeg_hint: Option<EmbeddedJpegRange>,
+) -> Result<RgbImage, PreviewExtractError> {
     if let Some(ref raw_path) = asset.raw_path {
         let path = Path::new(raw_path);
-        match extract_embedded_jpeg_from_file(path) {
+        let embedded_result = match embedded_jpeg_hint {
+            Some(range) => match read_embedded_jpeg_range(path, range) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(_) => extract_embedded_jpeg_from_file(path),
+            },
+            None => extract_embedded_jpeg_from_file(path),
+        };
+        match embedded_result {
             Ok(Some(jpeg_bytes)) => {
                 let dyn_img = image::load_from_memory_with_format(&jpeg_bytes, ImageFormat::Jpeg)?;
                 return Ok(apply_exif_orientation(dyn_img, asset.orientation));

@@ -695,6 +695,13 @@ export interface ImportFolderReport {
   warnings: string[];
 }
 
+export interface ImportProgressEvent {
+  stage: string;
+  completed: number;
+  total: number;
+  currentFile: string | null;
+}
+
 export interface UpdateCullingInput {
   photoId: string;
   pickFlag?: PickFlag;

@@ -1,14 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
+use rayon::prelude::*;
 use walkdir::WalkDir;
 
 use crate::error::TriageError;
 use crate::ingest::exiftool::{FallbackExifMetadata, MetadataFallback};
 use crate::ingest::heic::parse_heic_container;
-use crate::ingest::tiff_exif::{parse_exif_from_file, ParsedExif};
+use crate::ingest::tiff_exif::{parse_exif_from_file, EmbeddedJpegRange, ParsedExif};
 use crate::models::{
     build_stem_key, compute_photo_id, normalize_path_str, now_epoch_ms, CaptureFormat, ColorLabel,
     PairStatus, PhotoAsset, PickFlag, PreviewStatus,
@@ -19,6 +21,7 @@ pub struct ScanResult {
     pub folder_path: String,
     pub total_discovered_files: usize,
     pub assets: Vec<PhotoAsset>,
+    pub embedded_jpegs: HashMap<String, EmbeddedJpegRange>,
     pub paired_count: usize,
     pub standalone_raw_count: usize,
     pub standalone_raster_count: usize,
@@ -45,6 +48,15 @@ pub fn scan_folder(
     folder_path: &Path,
     recursive: bool,
     metadata_fallback: Option<&dyn MetadataFallback>,
+) -> Result<ScanResult, TriageError> {
+    scan_folder_with_progress(folder_path, recursive, metadata_fallback, None)
+}
+
+pub fn scan_folder_with_progress(
+    folder_path: &Path,
+    recursive: bool,
+    metadata_fallback: Option<&dyn MetadataFallback>,
+    on_progress: Option<&(dyn Fn(usize, usize, Option<&str>) + Send + Sync)>,
 ) -> Result<ScanResult, TriageError> {
     if !folder_path.exists() {
         return Err(TriageError::NotFound(format!(
@@ -175,129 +187,174 @@ pub fn scan_folder(
     }
 
     let imported_at_ms = now_epoch_ms();
-    let mut assets = Vec::with_capacity(buckets.len());
+    let bucket_vec: Vec<(String, StemBucket)> = buckets.into_iter().collect();
+    let total_buckets = bucket_vec.len();
+    let scanned_counter = AtomicUsize::new(0);
+
+    struct ScannedBucketOutput {
+        asset: PhotoAsset,
+        embedded_jpeg: Option<EmbeddedJpegRange>,
+        pair_status: PairStatus,
+        warnings: Vec<String>,
+    }
+
+    let bucket_outputs: Vec<Option<ScannedBucketOutput>> = bucket_vec
+        .into_par_iter()
+        .map(|(stem_key, bucket)| {
+            let id = compute_photo_id(&stem_key);
+            let (raw, raster) = (bucket.raw, bucket.raster);
+
+            let (pair_status, primary_file, file_name) = match (&raw, &raster) {
+                (Some(r), Some(j)) => (
+                    PairStatus::Paired,
+                    r,
+                    format!("{} + .{}", r.file_name, j.ext_display),
+                ),
+                (Some(r), None) => (PairStatus::RawOnly, r, r.file_name.clone()),
+                (None, Some(j)) => (PairStatus::RasterOnly, j, j.file_name.clone()),
+                (None, None) => return None,
+            };
+
+            let mut local_warnings = Vec::new();
+            let mut initial_preview_status = PreviewStatus::FallbackMetadataOnly;
+            let mut initial_preview_note: Option<String> = None;
+
+            if let Some(ref rst) = raster {
+                if rst.format == CaptureFormat::Heic {
+                    if let Err(err) = parse_heic_container(&rst.path_buf) {
+                        local_warnings.push(format!(
+                            "Invalid HEIC container '{}': {err}",
+                            rst.normalized_path
+                        ));
+                        if raw.is_none() {
+                            initial_preview_status = PreviewStatus::Error;
+                            initial_preview_note = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+
+            let mut exif = extract_best_exif(raw.as_ref(), raster.as_ref(), &mut local_warnings);
+            let embedded_jpeg = exif.embedded_jpeg;
+
+            if exif_needs_fallback(&exif) {
+                if let Some(fb) = metadata_fallback {
+                    if fb.is_available() {
+                        if let Some(fb_meta) = fb.extract_metadata(&primary_file.path_buf) {
+                            merge_fallback_exif(&mut exif, fb_meta);
+                        }
+                    }
+                }
+            }
+
+            let (file_size_bytes, modified_time_ms) = match fs::metadata(&primary_file.path_buf) {
+                Ok(meta) => {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    (meta.len(), mtime)
+                }
+                Err(err) => {
+                    local_warnings.push(format!(
+                        "Failed to stat '{}': {err}",
+                        primary_file.normalized_path
+                    ));
+                    (0, 0)
+                }
+            };
+
+            let done = scanned_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(cb) = on_progress {
+                if done == 1 || done == total_buckets || done % 10 == 0 {
+                    cb(done, total_buckets, Some(&file_name));
+                }
+            }
+
+            Some(ScannedBucketOutput {
+                asset: PhotoAsset {
+                    id,
+                    stem_key,
+                    file_name,
+                    primary_path: primary_file.normalized_path.clone(),
+                    raw_path: raw.as_ref().map(|r| r.normalized_path.clone()),
+                    raster_path: raster.as_ref().map(|j| j.normalized_path.clone()),
+                    raw_format: raw.as_ref().map(|r| r.format),
+                    raster_format: raster.as_ref().map(|j| j.format),
+                    pair_status,
+                    camera_make: exif.camera_make,
+                    camera_model: exif.camera_model,
+                    capture_time_ms: exif.capture_time_ms,
+                    capture_time_iso: exif.capture_time_iso,
+                    width: exif.width,
+                    height: exif.height,
+                    orientation: exif.orientation,
+                    iso: exif.iso,
+                    shutter_speed: exif.shutter_speed,
+                    aperture: exif.aperture,
+                    focal_length_mm: exif.focal_length_mm,
+                    thumb_path: None,
+                    preview_path: None,
+                    preview_status: initial_preview_status,
+                    preview_note: initial_preview_note,
+                    pick_flag: PickFlag::Unflagged,
+                    rating: 0,
+                    color_label: ColorLabel::None,
+                    xmp_synced_at_ms: None,
+                    file_size_bytes,
+                    modified_time_ms,
+                    imported_at_ms,
+                },
+                embedded_jpeg,
+                pair_status,
+                warnings: local_warnings,
+            })
+        })
+        .collect();
+
+    let mut assets = Vec::with_capacity(total_buckets);
+    let mut embedded_jpegs = HashMap::new();
     let mut paired_count = 0usize;
     let mut standalone_raw_count = 0usize;
     let mut standalone_raster_count = 0usize;
 
-    for (stem_key, bucket) in buckets {
-        let id = compute_photo_id(&stem_key);
-        let (raw, raster) = (bucket.raw, bucket.raster);
-
-        let (pair_status, primary_file, file_name) = match (&raw, &raster) {
-            (Some(r), Some(j)) => {
-                paired_count += 1;
-                (
-                    PairStatus::Paired,
-                    r,
-                    format!("{} + .{}", r.file_name, j.ext_display),
-                )
-            }
-            (Some(r), None) => {
-                standalone_raw_count += 1;
-                (PairStatus::RawOnly, r, r.file_name.clone())
-            }
-            (None, Some(j)) => {
-                standalone_raster_count += 1;
-                (PairStatus::RasterOnly, j, j.file_name.clone())
-            }
-            (None, None) => continue,
-        };
-
-        let mut initial_preview_status = PreviewStatus::FallbackMetadataOnly;
-        let mut initial_preview_note: Option<String> = None;
-
-        // Validate HEIC container if a HEIC raster is present.
-        if let Some(ref rst) = raster {
-            if rst.format == CaptureFormat::Heic {
-                if let Err(err) = parse_heic_container(&rst.path_buf) {
-                    warnings.push(format!(
-                        "Invalid HEIC container '{}': {err}",
-                        rst.normalized_path
-                    ));
-                    if raw.is_none() {
-                        initial_preview_status = PreviewStatus::Error;
-                        initial_preview_note = Some(err.to_string());
-                    }
-                }
-            }
+    for out in bucket_outputs.into_iter().flatten() {
+        match out.pair_status {
+            PairStatus::Paired => paired_count += 1,
+            PairStatus::RawOnly => standalone_raw_count += 1,
+            PairStatus::RasterOnly => standalone_raster_count += 1,
         }
-
-        let mut exif = extract_best_exif(raw.as_ref(), raster.as_ref(), &mut warnings);
-
-        if exif_needs_fallback(&exif) {
-            if let Some(fb) = metadata_fallback {
-                if fb.is_available() {
-                    if let Some(fb_meta) = fb.extract_metadata(&primary_file.path_buf) {
-                        merge_fallback_exif(&mut exif, fb_meta);
-                    }
-                }
-            }
+        if let Some(range) = out.embedded_jpeg {
+            embedded_jpegs.insert(out.asset.id.clone(), range);
         }
-
-        let (file_size_bytes, modified_time_ms) = match fs::metadata(&primary_file.path_buf) {
-            Ok(meta) => {
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_millis() as i64)
-                    .unwrap_or(0);
-                (meta.len(), mtime)
-            }
-            Err(err) => {
-                warnings.push(format!(
-                    "Failed to stat '{}': {err}",
-                    primary_file.normalized_path
-                ));
-                (0, 0)
-            }
-        };
-
-        assets.push(PhotoAsset {
-            id,
-            stem_key,
-            file_name,
-            primary_path: primary_file.normalized_path.clone(),
-            raw_path: raw.as_ref().map(|r| r.normalized_path.clone()),
-            raster_path: raster.as_ref().map(|j| j.normalized_path.clone()),
-            raw_format: raw.as_ref().map(|r| r.format),
-            raster_format: raster.as_ref().map(|j| j.format),
-            pair_status,
-            camera_make: exif.camera_make,
-            camera_model: exif.camera_model,
-            capture_time_ms: exif.capture_time_ms,
-            capture_time_iso: exif.capture_time_iso,
-            width: exif.width,
-            height: exif.height,
-            orientation: exif.orientation,
-            iso: exif.iso,
-            shutter_speed: exif.shutter_speed,
-            aperture: exif.aperture,
-            focal_length_mm: exif.focal_length_mm,
-            thumb_path: None,
-            preview_path: None,
-            preview_status: initial_preview_status,
-            preview_note: initial_preview_note,
-            pick_flag: PickFlag::Unflagged,
-            rating: 0,
-            color_label: ColorLabel::None,
-            xmp_synced_at_ms: None,
-            file_size_bytes,
-            modified_time_ms,
-            imported_at_ms,
-        });
+        warnings.extend(out.warnings);
+        assets.push(out.asset);
     }
 
     Ok(ScanResult {
         folder_path: normalized_root,
         total_discovered_files,
         assets,
+        embedded_jpegs,
         paired_count,
         standalone_raw_count,
         standalone_raster_count,
         warnings,
     })
+}
+
+fn exif_is_complete(exif: &ParsedExif) -> bool {
+    exif.camera_make.is_some()
+        && exif.camera_model.is_some()
+        && exif.capture_time_ms.is_some()
+        && exif.width.is_some()
+        && exif.height.is_some()
+        && exif.iso.is_some()
+        && exif.shutter_speed.is_some()
+        && exif.aperture.is_some()
+        && exif.focal_length_mm.is_some()
 }
 
 fn extract_best_exif(
@@ -315,6 +372,14 @@ fn extract_best_exif(
             None
         }
     });
+
+    // Optimization: if the paired RAW already provided complete EXIF, skip opening the JPG
+    // completely during folder scan (cuts SD card file opens in half!).
+    if let Some(ref primary) = raw_exif {
+        if exif_is_complete(primary) {
+            return primary.clone();
+        }
+    }
 
     let raster_exif = raster.and_then(|rst| {
         if rst.format == CaptureFormat::Jpg {

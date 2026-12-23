@@ -78,6 +78,23 @@ export const App: React.FC<AppProps> = ({ transport: providedTransport }) => {
           data-testid="status-banner"
         >
           <span>{store.state.error ?? store.state.statusMessage}</span>
+          {store.state.importProgress && store.state.importProgress.total > 0 && (
+            <div className="status-progress-track" aria-hidden="true">
+              <div
+                className="status-progress-fill"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round(
+                      (store.state.importProgress.completed /
+                        store.state.importProgress.total) *
+                        100,
+                    ),
+                  )}%`,
+                }}
+              />
+            </div>
+          )}
         </div>
       )}
 

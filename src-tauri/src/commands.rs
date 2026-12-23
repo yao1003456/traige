@@ -2,8 +2,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rayon::prelude::*;
-
 use crate::analysis::gemini::{MAX_AI_IMAGE_EDGE, MIN_AI_IMAGE_EDGE};
 use crate::analysis::{
     self, mask_api_key, parse_phash_hex, AiBatchEvaluationRequest, AiEvaluationRequest,
@@ -20,11 +18,13 @@ use crate::models::{
     normalize_path_str, now_epoch_ms, AiSettingsView, AnalysisResult, ApplyAiSuggestionsReport,
     ApplyAiSuggestionsRequest, BatchExportJpegReport, BatchExportJpegRequest, CatalogSnapshot,
     ExportLutReport, ExportLutRequest, ExportTiffReport, ExportTiffRequest, ExportXmpReport,
-    ExportXmpRequest, FilterQuery, ImportFolderReport, ImportFolderRequest, PhotoAsset, PhotoItem,
-    PickFlag, PreviewStatus, ProposeMoodsRequest, RunAiCullingReport, RunAiCullingRequest,
+    ExportXmpRequest, FilterQuery, ImportFolderReport, ImportFolderRequest, ImportProgressEvent,
+    PhotoItem, PickFlag, ProposeMoodsRequest, RunAiCullingReport, RunAiCullingRequest,
     SaveEditRecipeInput, SyncLookReport, SyncLookRequest, UpdateAiSettingsInput,
     UpdateCullingInput,
 };
+#[cfg(test)]
+use crate::models::{PhotoAsset, PreviewStatus};
 use crate::preview;
 use crate::runtime::AppState;
 
@@ -37,14 +37,17 @@ const SETTING_AI_MAX_EDGE: &str = "ai.max_image_edge";
 const SETTING_AI_AUTO_APPLY: &str = "ai.auto_apply_suggestions";
 const STANDALONE_AI_BATCH_SIZE: usize = 6;
 
-enum AnalysisSource<'a> {
-    Decoded(&'a image::RgbImage),
-    PreviewPath(&'a str),
-}
-
 pub fn import_folder_impl(
     state: &AppState,
     request: ImportFolderRequest,
+) -> Result<ImportFolderReport, TriageError> {
+    import_folder_with_progress(state, request, None)
+}
+
+pub fn import_folder_with_progress(
+    state: &AppState,
+    request: ImportFolderRequest,
+    on_progress: Option<&(dyn Fn(ImportProgressEvent) + Send + Sync)>,
 ) -> Result<ImportFolderReport, TriageError> {
     let trimmed = request.folder_path.trim();
     if trimmed.is_empty() {
@@ -67,28 +70,38 @@ pub fn import_folder_impl(
         )));
     }
 
+    if let Some(cb) = on_progress {
+        cb(ImportProgressEvent {
+            stage: "scanning".to_string(),
+            completed: 0,
+            total: 0,
+            current_file: None,
+        });
+    }
+
     let exiftool = ExifToolHook::new();
-    let scan = ingest::scan_folder(folder, request.recursive, Some(&exiftool))?;
+    let scan_cb = on_progress.map(|cb| {
+        move |done: usize, total: usize, file: Option<&str>| {
+            cb(ImportProgressEvent {
+                stage: "scanning".to_string(),
+                completed: done,
+                total,
+                current_file: file.map(ToOwned::to_owned),
+            });
+        }
+    });
+    let scan = ingest::scan_folder_with_progress(
+        folder,
+        request.recursive,
+        Some(&exiftool),
+        scan_cb
+            .as_ref()
+            .map(|f| f as &(dyn Fn(usize, usize, Option<&str>) + Send + Sync)),
+    )?;
     let mut warnings = scan.warnings;
 
-    let cache_report = preview::generate_preview_cache(
-        scan.assets,
-        &state.cache_root,
-        Arc::clone(&state.heic_decoder),
-    )?;
-    warnings.extend(cache_report.warnings);
-
-    let assets: Vec<PhotoAsset> = cache_report
-        .items
-        .iter()
-        .map(|item| item.asset.clone())
-        .collect();
-    let imported_photos = assets.len();
-
-    state.repo.upsert_assets(&assets)?;
-
-    let burst_group_count = if request.run_analysis {
-        let complete_analyzed_ids: HashSet<String> = state
+    let complete_analyzed_ids: HashSet<String> = if request.run_analysis {
+        state
             .repo
             .list_all_items()?
             .into_iter()
@@ -101,61 +114,69 @@ pub fn import_folder_impl(
                     }
                 })
             })
-            .collect();
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
-        let to_analyze: Vec<(&str, AnalysisSource<'_>)> = cache_report
-            .items
-            .iter()
-            .filter_map(|item| {
-                if let Some(ref rgb) = item.source_rgb {
-                    Some((item.asset.id.as_str(), AnalysisSource::Decoded(rgb)))
-                } else if item.asset.preview_status == PreviewStatus::Ready
-                    && !complete_analyzed_ids.contains(&item.asset.id)
-                {
-                    item.asset
-                        .preview_path
-                        .as_deref()
-                        .map(|p| (item.asset.id.as_str(), AnalysisSource::PreviewPath(p)))
-                } else {
-                    None
-                }
-            })
-            .collect();
+    let cache_cb = on_progress.map(|cb| {
+        move |done: usize, total: usize, file: Option<&str>| {
+            cb(ImportProgressEvent {
+                stage: "importing".to_string(),
+                completed: done,
+                total,
+                current_file: file.map(ToOwned::to_owned),
+            });
+        }
+    });
 
-        let computed: Vec<(String, Result<analysis::ImageMetrics, String>)> = to_analyze
-            .into_par_iter()
-            .map(|(photo_id, source)| {
-                let res = match source {
-                    AnalysisSource::Decoded(rgb) => Ok(analysis::compute_metrics(rgb)),
-                    AnalysisSource::PreviewPath(path) => image::open(path)
-                        .map(|img| analysis::compute_metrics(&img.to_rgb8()))
-                        .map_err(|err| {
-                            format!("Failed opening cached preview '{path}' for analysis: {err}")
-                        }),
-                };
-                (photo_id.to_string(), res)
-            })
-            .collect();
+    let cache_report = preview::generate_preview_cache_streaming(
+        scan.assets,
+        &scan.embedded_jpegs,
+        &complete_analyzed_ids,
+        request.run_analysis,
+        &state.cache_root,
+        Arc::clone(&state.heic_decoder),
+        cache_cb
+            .as_ref()
+            .map(|f| f as &(dyn Fn(usize, usize, Option<&str>) + Send + Sync)),
+    )?;
+    warnings.extend(cache_report.warnings);
 
-        let analyzed_at_ms = now_epoch_ms();
-        let mut analyses = Vec::with_capacity(computed.len());
-        for (photo_id, res) in computed {
-            match res {
-                Ok(metrics) => analyses.push(AnalysisResult {
-                    photo_id,
-                    phash_hex: Some(metrics.phash_hex),
-                    sharpness_score: Some(metrics.sharpness_score),
-                    laplacian_variance: Some(metrics.laplacian_variance),
-                    tenengrad_score: Some(metrics.tenengrad_score),
-                    highlight_clipping_pct: Some(metrics.highlight_clipping_pct),
-                    shadow_clipping_pct: Some(metrics.shadow_clipping_pct),
-                    burst_group_id: None,
-                    burst_rank: None,
-                    is_burst_representative: false,
-                    analyzed_at_ms,
-                }),
-                Err(warn) => warnings.push(warn),
-            }
+    let imported_photos = cache_report.items.len();
+    let analyzed_at_ms = now_epoch_ms();
+    let mut assets = Vec::with_capacity(imported_photos);
+    let mut analyses = Vec::new();
+
+    for item in cache_report.items {
+        if let Some(metrics) = item.metrics {
+            analyses.push(AnalysisResult {
+                photo_id: item.asset.id.clone(),
+                phash_hex: Some(metrics.phash_hex),
+                sharpness_score: Some(metrics.sharpness_score),
+                laplacian_variance: Some(metrics.laplacian_variance),
+                tenengrad_score: Some(metrics.tenengrad_score),
+                highlight_clipping_pct: Some(metrics.highlight_clipping_pct),
+                shadow_clipping_pct: Some(metrics.shadow_clipping_pct),
+                burst_group_id: None,
+                burst_rank: None,
+                is_burst_representative: false,
+                analyzed_at_ms,
+            });
+        }
+        assets.push(item.asset);
+    }
+
+    state.repo.upsert_assets(&assets)?;
+
+    let burst_group_count = if request.run_analysis {
+        if let Some(cb) = on_progress {
+            cb(ImportProgressEvent {
+                stage: "bursts".to_string(),
+                completed: imported_photos,
+                total: imported_photos,
+                current_file: None,
+            });
         }
 
         state.repo.upsert_analyses(&analyses)?;
@@ -947,13 +968,21 @@ pub fn batch_export_jpeg_impl(
 
 #[tauri::command]
 pub async fn import_folder(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     request: ImportFolderRequest,
 ) -> Result<ImportFolderReport, TriageError> {
+    use tauri::Emitter;
+
     let app_state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || import_folder_impl(&app_state, request))
-        .await
-        .map_err(|err| TriageError::Internal(format!("Import task failed: {err}")))?
+    tauri::async_runtime::spawn_blocking(move || {
+        let emit_cb = move |evt: ImportProgressEvent| {
+            let _ = app.emit("triage://import-progress", &evt);
+        };
+        import_folder_with_progress(&app_state, request, Some(&emit_cb))
+    })
+    .await
+    .map_err(|err| TriageError::Internal(format!("Import task failed: {err}")))?
 }
 
 #[tauri::command]

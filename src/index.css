@@ -450,9 +450,25 @@ body,
 
 /* Status strip */
 .status-banner {
+  position: relative;
   padding: 6px 14px;
   font-size: 12px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.status-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--border-subtle);
+}
+
+.status-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.15s ease-out;
 }
 
 .status-banner.is-info {

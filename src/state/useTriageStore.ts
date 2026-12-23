@@ -16,6 +16,7 @@ import {
   type ExportXmpRequest,
   type FilterQuery,
   type ImportFolderReport,
+  type ImportProgressEvent,
   type PhotoItem,
   type PickFlag,
   type ProposeMoodsRequest,
@@ -64,6 +65,7 @@ export interface TriageState {
   busy: boolean;
   statusMessage: string | null;
   error: string | null;
+  importProgress: ImportProgressEvent | null;
   lastImportReport: ImportFolderReport | null;
   lastExportReport: ExportXmpReport | null;
   aiSettings: AiSettingsView | null;
@@ -114,6 +116,7 @@ export function createInitialTriageState(
     busy: false,
     statusMessage: null,
     error: null,
+    importProgress: null,
     lastImportReport: null,
     lastExportReport: null,
     aiSettings: null,
@@ -129,6 +132,7 @@ export type TriageAction =
   | { type: "SET_BUSY"; busy: boolean; statusMessage?: string | null }
   | { type: "SET_ERROR"; error: string | null }
   | { type: "SET_STATUS"; statusMessage: string | null }
+  | { type: "SET_IMPORT_PROGRESS"; progress: ImportProgressEvent | null }
   | {
       type: "CATALOG_LOADED";
       photos: PhotoItem[];
@@ -308,6 +312,7 @@ export function triageReducer(
       return {
         ...state,
         busy: false,
+        importProgress: null,
         error: action.error,
       };
     case "SET_STATUS":
@@ -315,6 +320,29 @@ export function triageReducer(
         ...state,
         statusMessage: action.statusMessage,
       };
+    case "SET_IMPORT_PROGRESS": {
+      const p = action.progress;
+      if (!p) {
+        return { ...state, importProgress: null };
+      }
+      let msg = state.statusMessage;
+      if (p.stage === "scanning") {
+        msg =
+          p.total > 0
+            ? `Scanning folder: ${p.completed} / ${p.total}`
+            : "Scanning folder…";
+      } else if (p.stage === "importing") {
+        const filePart = p.currentFile ? ` — ${p.currentFile}` : "";
+        msg = `Importing previews: ${p.completed} / ${p.total}${filePart}`;
+      } else if (p.stage === "bursts") {
+        msg = `Grouping bursts (${p.total} photos)…`;
+      }
+      return {
+        ...state,
+        importProgress: p,
+        statusMessage: msg,
+      };
+    }
     case "CATALOG_LOADED": {
       const nextVisible = computeVisiblePhotos(
         action.photos,
@@ -466,6 +494,7 @@ export function triageReducer(
     case "IMPORT_COMPLETED":
       return {
         ...state,
+        importProgress: null,
         lastImportReport: action.report,
         statusMessage: `Imported ${action.report.importedPhotos} photos (${action.report.burstGroupCount} bursts)`,
       };
@@ -631,6 +660,32 @@ export function useTriageStore({
       void loadAiSettings();
     }
   }, [autoLoad, loadAiSettings, loadCatalog]);
+
+  useEffect(() => {
+    if (!transport.onImportProgress) {
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void transport
+      .onImportProgress((evt) => {
+        if (active) {
+          dispatch({ type: "SET_IMPORT_PROGRESS", progress: evt });
+        }
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [transport]);
 
   const setFilter = useCallback(
     async (patch: Partial<FilterQuery>) => {

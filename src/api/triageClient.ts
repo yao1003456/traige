@@ -1,4 +1,5 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   createDefaultEditRecipe,
   sanitizeEditRecipe,
@@ -22,6 +23,7 @@ import {
   type FilterQuery,
   type ImportFolderReport,
   type ImportFolderRequest,
+  type ImportProgressEvent,
   type PhotoItem,
   type ProposeMoodsRequest,
   type RunAiCullingReport,
@@ -55,6 +57,9 @@ export interface TriageTransport {
     request: BatchExportJpegRequest,
   ): Promise<BatchExportJpegReport>;
   resolveImageUrl(path: string | null): string | null;
+  onImportProgress?(
+    handler: (event: ImportProgressEvent) => void,
+  ): Promise<() => void>;
 }
 
 export function isTauriRuntime(): boolean {
@@ -87,6 +92,14 @@ export class TauriTransport implements TriageTransport {
 
   async pickFolderDialog(): Promise<string | null> {
     return invoke<string | null>("pick_folder_dialog");
+  }
+
+  async onImportProgress(
+    handler: (event: ImportProgressEvent) => void,
+  ): Promise<() => void> {
+    return listen<ImportProgressEvent>("triage://import-progress", (evt) => {
+      handler(evt.payload);
+    });
   }
 
   async getAiSettings(): Promise<AiSettingsView> {

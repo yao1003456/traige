@@ -597,6 +597,15 @@ pub struct ImportFolderReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ImportProgressEvent {
+    pub stage: String,
+    pub completed: usize,
+    pub total: usize,
+    pub current_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateCullingInput {
     pub photo_id: String,
     pub pick_flag: Option<PickFlag>,
